@@ -667,3 +667,395 @@ def arrange_windows_visible(
             f"{drag_note}{suffix}."
         )
     return changed
+
+
+def _exit_fullscreen_macos(app_name: str | None = None) -> int:
+    """Exit native macOS AXFullScreen on one app or all non-terminal visible apps; return count exited."""
+    ignored = ", ".join(f'"{name}"' for name in _IGNORED_MACOS_APPS)
+    if app_name:
+        safe_name = app_name.replace('"', '\\"')
+        script = f'''
+        set exitedCount to 0
+        tell application "System Events"
+            if exists process "{safe_name}" then
+                tell process "{safe_name}"
+                    try
+                        repeat with w in windows
+                            try
+                                if value of attribute "AXFullScreen" of w is true then
+                                    set value of attribute "AXFullScreen" of w to false
+                                    set exitedCount to exitedCount + 1
+                                end if
+                            end try
+                        end repeat
+                    end try
+                end tell
+            end if
+        end tell
+        return exitedCount as string
+        '''
+    else:
+        script = f'''
+        set ignoredApps to {{{ignored}}}
+        set exitedCount to 0
+        tell application "System Events"
+            set procs to every application process whose background only is false and visible is true
+            repeat with p in procs
+                set appName to name of p
+                if ignoredApps does not contain appName then
+                    try
+                        repeat with w in windows of p
+                            try
+                                if value of attribute "AXFullScreen" of w is true then
+                                    set value of attribute "AXFullScreen" of w to false
+                                    set exitedCount to exitedCount + 1
+                                end if
+                            end try
+                        end repeat
+                    end try
+                end if
+            end repeat
+        end tell
+        return exitedCount as string
+        '''
+    raw = _run_osascript(script, label=f"exit_fullscreen:{app_name or 'all'}")
+    try:
+        count = int(raw) if raw else 0
+    except ValueError:
+        count = 0
+    if count > 0:
+        # Allow macOS Space transition animation to finish before resizing/minimizing
+        time.sleep(0.45)
+    return count
+
+
+def get_frontmost_app_macos() -> str | None:
+    """Return the frontmost visible non-terminal macOS app name, or None."""
+    if sys.platform != "darwin":
+        return None
+    script = '''
+    tell application "System Events"
+        set procs to every application process whose frontmost is true
+        if (count of procs) > 0 then
+            return name of item 1 of procs
+        end if
+    end tell
+    return ""
+    '''
+    name = _run_osascript(script, label="frontmost_app")
+    if not name or name in _IGNORED_MACOS_APPS:
+        return None
+    return name
+
+
+def _apply_window_bounds_with_fallback(
+    config: AuraConfig,
+    win: WindowInfo,
+    target: WindowBounds,
+    screen_width: int,
+    screen_height: int,
+) -> bool:
+    """Resize/position a single window with minimum-size clamping and manual drag fallback.
+
+    Returns True if the window's bounds actually changed.
+    """
+    cache_key = (win.app_name, win.window_index)
+    known_min = _MIN_SIZE_CACHE.get(cache_key)
+    desired_w = max(target.width, known_min[0]) if known_min else target.width
+    desired_h = max(target.height, known_min[1]) if known_min else target.height
+    clamped_goal = clamp_bounds_to_screen(
+        WindowBounds(x=target.x, y=target.y, width=desired_w, height=desired_h),
+        screen_width,
+        screen_height,
+        menu_bar_height=config.menu_bar_reserve_px,
+        dock_height=config.dock_reserve_px,
+        gap=config.window_gap_px,
+    )
+    if bounds_match(win.bounds, clamped_goal, tolerance=32) and not is_offscreen(
+        win.bounds,
+        screen_width,
+        screen_height,
+        menu_bar_height=config.menu_bar_reserve_px,
+        dock_height=config.dock_reserve_px,
+        gap=config.window_gap_px,
+    ):
+        return False
+
+    _apply_osascript_bounds(win.app_name, win.window_index, clamped_goal)
+    actual = _get_window_bounds_macos(win.app_name, win.window_index) or win.bounds
+
+    if actual.width > target.width + 20 or actual.height > target.height + 20:
+        _MIN_SIZE_CACHE[cache_key] = (
+            max(target.width, actual.width),
+            max(target.height, actual.height),
+        )
+        clamped_goal = clamp_bounds_to_screen(
+            WindowBounds(x=target.x, y=target.y, width=actual.width, height=actual.height),
+            screen_width,
+            screen_height,
+            menu_bar_height=config.menu_bar_reserve_px,
+            dock_height=config.dock_reserve_px,
+            gap=config.window_gap_px,
+        )
+        if not bounds_match(actual, clamped_goal, tolerance=20):
+            _apply_osascript_bounds(win.app_name, win.window_index, clamped_goal)
+            actual = _get_window_bounds_macos(win.app_name, win.window_index) or actual
+
+    if is_offscreen(
+        actual,
+        screen_width,
+        screen_height,
+        menu_bar_height=config.menu_bar_reserve_px,
+        dock_height=config.dock_reserve_px,
+        gap=config.window_gap_px,
+    ) or not bounds_match(actual, clamped_goal, tolerance=48):
+        print(
+            f"[window] Dragging '{win.app_name}' (#{win.window_index}) "
+            f"from {actual.as_tuple()} to {clamped_goal.as_tuple()}..."
+        )
+        try:
+            safe_name = win.app_name.replace('"', '\\"')
+            _run_osascript(f'tell application "{safe_name}" to activate', label=f"activate:{win.app_name}")
+            time.sleep(0.12)
+            drag_window_to_bounds(
+                actual,
+                clamped_goal,
+                screen_width,
+                screen_height,
+                move_duration=min(0.2, config.mouse_move_duration),
+            )
+        except Exception as exc:
+            print(f"[window] warning (manual drag {win.app_name}): {exc}")
+
+    return not bounds_match(win.bounds, actual, tolerance=16)
+
+
+def maximize_frontmost_window(
+    config: AuraConfig,
+    *,
+    reason: str = "",
+) -> int:
+    """Expand ONLY the active frontmost app's primary window to fill the screen above the Dock.
+
+    Any secondary windows of the active app (e.g. Mail Compose, dialogs) are kept intact on top
+    and only clamped inside all 4 screen edges if clipped. Other apps are never tiled or resized.
+    """
+    if not config.auto_maximize_active_window or config.dry_run:
+        return 0
+    if sys.platform != "darwin":
+        return 0
+
+    screen = _get_logical_screen_size()
+    if screen is None:
+        return 0
+    width, height = screen
+
+    active_app = get_frontmost_app_macos()
+    windows = _list_standard_windows_macos()
+    if not windows:
+        return 0
+
+    target_windows = [w for w in windows if w.app_name == active_app] if active_app else []
+    if not target_windows:
+        # Fall back to the first visible non-terminal app window if frontmost was Terminal
+        first_app = windows[0].app_name
+        target_windows = [w for w in windows if w.app_name == first_app]
+
+    if not target_windows:
+        return 0
+
+    full_slot = compute_window_layout(
+        1,
+        width,
+        height,
+        menu_bar_height=config.menu_bar_reserve_px,
+        dock_height=config.dock_reserve_px,
+        gap=config.window_gap_px,
+    )[0]
+
+    changed = 0
+    for win in target_windows:
+        if not win.is_secondary:
+            if _apply_window_bounds_with_fallback(config, win, full_slot, width, height):
+                changed += 1
+        elif is_offscreen(
+            win.bounds,
+            width,
+            height,
+            menu_bar_height=config.menu_bar_reserve_px,
+            dock_height=config.dock_reserve_px,
+            gap=config.window_gap_px,
+        ):
+            clamped = clamp_bounds_to_screen(
+                win.bounds,
+                width,
+                height,
+                menu_bar_height=config.menu_bar_reserve_px,
+                dock_height=config.dock_reserve_px,
+                gap=config.window_gap_px,
+            )
+            _apply_osascript_bounds(win.app_name, win.window_index, clamped)
+            print(
+                f"[window] Repositioned secondary window '{win.app_name}' "
+                f"({win.title or f'#{win.window_index}'}) inside screen bounds: {clamped.as_tuple()}"
+            )
+            changed += 1
+
+    if changed > 0:
+        app_label = target_windows[0].app_name
+        suffix = f" ({reason})" if reason else ""
+        print(f"[window] Expanded '{app_label}' to full usable screen{suffix}.")
+    return changed
+
+
+def minimize_all_windows(
+    config: AuraConfig,
+    *,
+    exclude_apps: tuple[str, ...] = (),
+    reason: str = "",
+) -> list[str]:
+    """Minimize (or hide if an app resists minimizing) every visible non-terminal window.
+
+    Exits native AXFullScreen first because macOS cannot minimize fullscreen windows directly.
+    Returns the list of app names that were minimized/hidden so they can be restored at the end.
+    """
+    if not config.auto_minimize_between_tasks or config.dry_run:
+        return []
+    if sys.platform != "darwin":
+        return []
+
+    _exit_fullscreen_macos()
+
+    ignored = _IGNORED_MACOS_APPS + tuple(exclude_apps)
+    ignored_list = ", ".join(f'"{name.replace(chr(34), chr(92) + chr(34))}"' for name in ignored)
+    script = f'''
+    set ignoredApps to {{{ignored_list}}}
+    set minimizedApps to {{}}
+    tell application "System Events"
+        set procs to every application process whose background only is false and visible is true
+        repeat with p in procs
+            set appName to name of p
+            if ignoredApps does not contain appName then
+                set didAny to false
+                try
+                    set winCount to count of windows of p
+                    repeat with w in windows of p
+                        try
+                            set value of attribute "AXMinimized" of w to true
+                            set didAny to true
+                        end try
+                    end repeat
+                    -- Verify none stayed un-minimized; hide process (Cmd+H equivalent) as fallback
+                    set stillShown to false
+                    repeat with w in windows of p
+                        try
+                            if value of attribute "AXMinimized" of w is false then
+                                set stillShown to true
+                            end if
+                        end try
+                    end repeat
+                    if (winCount > 0 and (stillShown or not didAny)) then
+                        set visible of p to false
+                        set didAny to true
+                    end if
+                on error
+                    try
+                        set visible of p to false
+                        set didAny to true
+                    end try
+                end try
+                if didAny then
+                    set end of minimizedApps to appName
+                end if
+            end if
+        end repeat
+    end tell
+    set AppleScript's text item delimiters to linefeed
+    return minimizedApps as string
+    '''
+    raw = _run_osascript(script, label="minimize_all")
+    names = [line.strip() for line in (raw or "").splitlines() if line.strip()]
+    if names:
+        suffix = f" ({reason})" if reason else ""
+        print(f"[window] Minimized/hid {', '.join(names)}{suffix}.")
+    return names
+
+
+def restore_and_tile_windows(
+    config: AuraConfig,
+    app_names: list[str] | None = None,
+    *,
+    reason: str = "",
+) -> int:
+    """Un-hide/un-minimize all task app windows and tile them side-by-side for final verification."""
+    if not config.auto_tile_windows or config.dry_run:
+        return 0
+    if sys.platform != "darwin":
+        return 0
+
+    ignored_list = ", ".join(f'"{name}"' for name in _IGNORED_MACOS_APPS)
+    if app_names:
+        unique_names = list(dict.fromkeys(name for name in app_names if name and name not in _IGNORED_MACOS_APPS))
+    else:
+        unique_names = []
+
+    if unique_names:
+        target_list = ", ".join(f'"{name.replace(chr(34), chr(92) + chr(34))}"' for name in unique_names)
+        restore_script = f'''
+        set targetApps to {{{target_list}}}
+        set restoredCount to 0
+        tell application "System Events"
+            repeat with appNameRef in targetApps
+                set appName to (contents of appNameRef) as string
+                try
+                    if exists process appName then
+                        set p to process appName
+                        set visible of p to true
+                        repeat with w in windows of p
+                            try
+                                if value of attribute "AXMinimized" of w is true then
+                                    set value of attribute "AXMinimized" of w to false
+                                end if
+                                set restoredCount to restoredCount + 1
+                            end try
+                        end repeat
+                    end if
+                end try
+            end repeat
+        end tell
+        return restoredCount as string
+        '''
+    else:
+        restore_script = f'''
+        set ignoredApps to {{{ignored_list}}}
+        set restoredCount to 0
+        tell application "System Events"
+            set procs to every application process whose background only is false
+            repeat with p in procs
+                set appName to name of p
+                if ignoredApps does not contain appName then
+                    try
+                        set visible of p to true
+                        repeat with w in windows of p
+                            try
+                                if value of attribute "AXMinimized" of w is true then
+                                    set value of attribute "AXMinimized" of w to false
+                                end if
+                                set restoredCount to restoredCount + 1
+                            end try
+                        end repeat
+                    end try
+                end if
+            end repeat
+        end tell
+        return restoredCount as string
+        '''
+
+    _run_osascript(restore_script, label="restore_windows")
+    time.sleep(0.5)
+    reset_window_cache()
+    arranged = arrange_windows_visible(config, reason=reason or "final overview of all tasks")
+    if unique_names:
+        print(f"[window] Restored {len(unique_names)} app(s) for final overview: {', '.join(unique_names)}.")
+    return arranged
+

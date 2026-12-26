@@ -19,7 +19,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aura",
         description=(
-            "Aura — parallel voice-to-desktop agent powered by Google AI Studio. "
+            "Aura — sequential voice-to-desktop agent powered by Google AI Studio. "
+            "Completes one task/app at a time in full view, minimizes it, and tiles all windows at the end. "
             "In default mic mode, stays running until you say 'Quit Aura' and wakes on 'Aura'."
         ),
     )
@@ -103,6 +104,14 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
+
+    if config.execution_mode == "sequential":
+        print(
+            "[config] Mode: sequential (one task & full window at a time; "
+            "minimizes between tasks; tiles all windows at the end)."
+        )
+    else:
+        print("[config] Mode: parallel (concurrent planning across tracks).")
 
     if config.max_retries > 0:
         print(

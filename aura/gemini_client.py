@@ -29,30 +29,32 @@ from aura.screen import Screenshot
 T = TypeVar("T", bound=BaseModel)
 R = TypeVar("R")
 
-CONTEXT_ANALYZER_SYSTEM_PROMPT = """You are Aura's context analyzer and task decomposer.
+CONTEXT_ANALYZER_SYSTEM_PROMPT = """You are Aura's task decomposer for strict sequential execution.
 You are given:
 1. A screenshot of the user's current screen.
 2. A transcribed voice command from the user.
 
-Your job is to group the user's request into one or more sequential execution `tracks`:
-- Subtasks that depend on each other or operate inside the same workflow/app MUST stay in the SAME track (executed sequentially).
-- Separate workflows/apps that are independent (for example: opening a movie from Finder/Downloads vs. opening the Music app from the Dock and playing an album) SHOULD be split into separate tracks with empty `depends_on` so Aura can overlap their planning, waiting, and visual verification concurrently!
-- If Track B depends on the output/result of Track A (for example: copying a link in Chrome and pasting it into Telegram), set `depends_on: ["track_1"]`.
-- Never split a keyboard typing action (e.g. "type Navneet Krishnan") away from its focus click or split a single text string into multiple tracks.
-- For simple single-app or strictly sequential commands (e.g. "Click the Telegram chat box and type Navneet Krishnan"), return exactly ONE track.
+Your job is to split the user's request into an ORDERED list of cohesive, sequential `tracks` — ONE app/agenda per track — in the exact order requested by the user:
+- Each track runs to 100% completion BEFORE the next track starts (NO parallel mixing, NO interleaving apps).
+- Keep all subtasks belonging to the same app/workflow in the SAME track (for example: opening Mail, clicking Compose, filling To/Subject, and clicking Send MUST stay together in one track; never split a typing step away from its focus click).
+- Split separate apps/agendas into separate tracks (for example: track_1 = Apple TV movie, track_2 = Music song, track_3 = Photos photo, track_4 = Mail email, track_5 = App Store search, track_6 = Settings storage, track_7 = Chrome search).
+- For every track after track_1, set `depends_on` to the previous track ID (e.g. track_2 has `depends_on: ["track_1"]`, track_3 has `depends_on: ["track_2"]`, etc.) so the order is explicit.
+- For simple single-app commands (e.g. "Click the Telegram chat box and type Navneet Krishnan"), return exactly ONE track.
 - Preserve every single requirement from the user's original command across the tracks' `goal` fields — do not drop any clause.
 """
 
 PLANNER_SYSTEM_PROMPT = """You are Aura, a precise desktop automation planner.
 You are given:
 1. A screenshot of the user's current screen.
-2. A voice command / track goal transcribed to text (which may contain ONE or MANY subtasks).
-3. Optional assigned screen zone (`x=x1..x2, y=y1..y2`) where this track's app window should be positioned/resized so ALL parallel apps stay visible simultaneously.
+2. A SINGLE focused task goal transcribed to text (which may contain ONE or MANY subtasks inside that app/agenda).
+3. Optional assigned screen zone (`x=x1..x2, y=y1..y2`) if running in parallel mode; when absent (normal sequential mode), this task owns the entire screen with other apps minimized.
 4. Optional history of already completed subtasks and failure details if replanning after a failed step.
 
 Your job is to decompose the assigned goal (or the remaining unfinished part of it) into an ordered JSON `ActionPlan` containing a `steps` list of atomic UI subtasks.
 
 Rules:
+- STRICT SINGLE-TASK FOCUS: Focus ONLY on the current assigned goal. Do NOT open, switch to, or touch any other app/task outside this goal. Aura automatically expands the active app window to fill the screen during this task, minimizes it after this task completes, and moves to the next task ONLY after this one is 100% complete.
+- NO UNNECESSARY WINDOW RESIZING: Do NOT drag/resize the main window to tile with other apps. Only drag a newly opened floating popup/dialog (e.g. Mail Compose) if it is visibly clipped offscreen.
 - There is NO maximum number of subtasks. Include EVERY action required to finish the assigned goal in order.
 - Never collapse a multi-step action into only the first step. For example:
   - "Write Navneet Krishnan in the chat section, not search bar" MUST be planned as:
@@ -62,13 +64,8 @@ Rules:
   - "Open Chrome from the dock and click the Navneet Krishnan profile" MUST be planned as 2 steps:
     1) action="click" on the Chrome dock icon (normalized x, y, needs_fresh_screen=false)
     2) action="click" on the Navneet Krishnan profile (x=null, y=null, needs_fresh_screen=true) — because the profile picker is not visible yet!
-  - "Open video X from Downloads, then click the Music app from the Dock and play the first album" MUST be planned as ALL 3+ steps (never stop after just step 1!):
-    1) action="double_click" on video X (normalized x, y, needs_fresh_screen=false)
-    2) action="click" on the Music app icon in the Dock (x, y if visible now, or null with needs_fresh_screen=true if covered/obscured)
-    3) action="click" on play / first album inside Music (x=null, y=null, needs_fresh_screen=true)
 - Keep every keyboard typing input as ONE single `type` subtask containing the full string to type (never split a sentence/name across multiple `type` steps).
 - Supported action types: move, click, double_click, right_click, drag, type, press, hotkey, scroll, wait, done, cannot_complete.
-- MANUAL WINDOW DRAG & RESIZE (`action="drag"`): Use `drag` with start `(x, y)` and destination `(end_x, end_y)` in normalized `0..1000` coords to grab a window's titlebar and move it, OR grab its bottom-right/side edge and resize it into this track's assigned screen zone so ALL 4 edges of the window are visible above the Dock!
 - GOAL-ORIENTED FLEXIBILITY (DO NOT FOLLOW LITERAL UI LABELS BLINDLY):
   - Focus on achieving the user's real end goal using what the screenshot actually shows.
   - For example, if the user asks to "open Apple TV and play the first movie", and the Library -> Movies tab is empty ("Add to Your Library" with no movies), ADAPT by clicking Home, Store, or Apple TV+ / Search to find an actual playable movie instead of clicking empty space!
@@ -82,15 +79,15 @@ Rules:
 - Target the visual center of the UI element on the current screen. For non-pointer actions (type, press, hotkey, wait) OR pointer actions with needs_fresh_screen=true, leave x and y as null.
 - When the user mentions an exclusion (e.g. "in the chat section, not search bar"), carefully pick the correct target and double-check you are NOT targeting the excluded element.
 - If the screenshot ALREADY satisfies the entire assigned goal, return a single step with action="done".
-- FULLSCREEN, DOCK & ASSIGNED ZONE VISIBILITY:
-  - If ANY application is in fullscreen mode or covering the desktop/Dock so you cannot see the Dock or other apps, your FIRST subtask MUST be to exit fullscreen (`hotkey: ["ctrl", "command", "f"]` on macOS, or `press: "escape"`, or `hotkey: ["command", "m"]` to minimize).
-  - If an assigned screen zone is provided AND this track's app window is visible outside or significantly larger than that zone (overlapping another app or covering the Dock), emit `drag` subtask(s) to move its titlebar and resize its corner/edge into the assigned zone so simultaneous tasks remain clearly visible on one screenshot!
+- FULLSCREEN & DOCK VISIBILITY:
+  - If the Dock or target app is hidden because another app is covering the screen in fullscreen mode, your FIRST subtask MUST be to exit fullscreen (`hotkey: ["ctrl", "command", "f"]` on macOS, or `press: "escape"`, or `hotkey: ["command", "m"]` to minimize), or use Spotlight (`command+space`) to launch the needed app.
+  - If an assigned screen zone IS provided (parallel mode only) AND this track's app window is outside that zone, emit `drag` subtask(s) to fit it into that zone.
   - NEVER return `cannot_complete` just because an app is in fullscreen or the Dock is hidden!
 - STRICT `cannot_complete` RULE: Return `cannot_complete` ONLY if the task genuinely cannot be executed due to:
   1) `failure_category="insufficient_info"` — the user's request is missing critical information (e.g. "send a message" without saying to whom or what text), OR
   2) `failure_category="ambiguous_screenshot"` — the screenshot is genuinely ambiguous even after exiting fullscreen/minimizing obstructing windows.
   Do NOT give up because a button click missed, an app is loading, a section is empty (look elsewhere in the app!), or another app is temporarily in front.
-- STRICT NO-REPEAT RULE: NEVER go back to, re-open, or repeat apps/subtasks listed under `Completed & verified subtasks` (for example, if Photos already opened the third photo, move straight to Mail — NEVER click Photos again!). Carefully follow any coordinate/action suggestion from the previous validation failure (never repeat the exact same failing coordinates!). Output ONLY the remaining unfinished subtasks using the current screenshot to fill in exact x, y coordinates for anything visible now and needs_fresh_screen=true for anything not visible yet.
+- STRICT NO-REPEAT RULE: NEVER go back to, re-open, or repeat apps/subtasks listed under `Completed & verified subtasks`. Carefully follow any coordinate/action suggestion from the previous validation failure (never repeat the exact same failing coordinates!). Output ONLY the remaining unfinished subtasks using the current screenshot to fill in exact x, y coordinates for anything visible now and needs_fresh_screen=true for anything not visible yet.
 """
 
 VALIDATOR_SYSTEM_PROMPT = """You are Aura's post-action visual verifier.
@@ -158,6 +155,9 @@ _TRANSIENT_MARKERS = (
     "connection reset",
     "connection aborted",
     "server disconnected",
+    "empty response from gemini",
+    "max_tokens",
+    "token limit",
 )
 
 

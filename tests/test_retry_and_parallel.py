@@ -30,7 +30,11 @@ class Fake503Error(Exception):
         self.code = code
 
 
-def _make_config(tmp_path: Path, api_max_retries: int = 0) -> AuraConfig:
+def _make_config(
+    tmp_path: Path,
+    api_max_retries: int = 0,
+    execution_mode: str = "sequential",
+) -> AuraConfig:
     return AuraConfig(
         gemini_api_key="test",
         transcribe_api_key="test",
@@ -40,6 +44,7 @@ def _make_config(tmp_path: Path, api_max_retries: int = 0) -> AuraConfig:
         runs_dir=tmp_path / "runs",
         dry_run=True,
         save_artifacts=True,
+        execution_mode=execution_mode,
         api_max_retries=api_max_retries,
         api_retry_base_seconds=0.01,
         api_retry_max_wait_seconds=0.05,
@@ -151,7 +156,7 @@ class OverlapCheckingExecutor(ActionExecutor):
 
 
 def test_parallel_executor_runs_ai_concurrently_and_serializes_input(tmp_path: Path):
-    cfg = _make_config(tmp_path)
+    cfg = _make_config(tmp_path, execution_mode="parallel")
     barrier = threading.Barrier(2)
     tracks = [
         TaskTrack(track_id="track_1", name="Movie", goal="Open movie", reasoning="independent"),
@@ -185,7 +190,7 @@ def test_parallel_executor_runs_ai_concurrently_and_serializes_input(tmp_path: P
 
 
 def test_parallel_executor_respects_depends_on_ordering(tmp_path: Path):
-    cfg = _make_config(tmp_path)
+    cfg = _make_config(tmp_path, execution_mode="parallel")
     tracks = [
         TaskTrack(track_id="track_1", name="First", goal="First task", reasoning="prerequisite"),
         TaskTrack(
@@ -211,7 +216,7 @@ def test_parallel_executor_respects_depends_on_ordering(tmp_path: Path):
 
 
 def test_parallel_executor_global_audit_spawns_followup_and_tiles(tmp_path: Path):
-    cfg = _make_config(tmp_path)
+    cfg = _make_config(tmp_path, execution_mode="parallel")
     tile_calls: list[str] = []
 
     class FollowupBrain(ParallelTestBrain):
@@ -253,6 +258,162 @@ def test_parallel_executor_global_audit_spawns_followup_and_tiles(tmp_path: Path
     assert summary.global_goal_check_file is not None
     assert "initial desktop setup" in tile_calls
     assert "final global audit" in tile_calls
+
+
+def test_sequential_mode_completes_minimizes_each_task_and_tiles_all_at_end(tmp_path: Path):
+    cfg = _make_config(tmp_path)  # default execution_mode="sequential"
+    assert cfg.execution_mode == "sequential"
+
+    events: list[str] = []
+    seen_zones: list = []
+
+    class SequentialBrain:
+        def transcribe_audio(self, audio_bytes: bytes, mime_type: str = "audio/wav") -> str:
+            return "Open Mail and send email, then open Music and play song"
+
+        def analyze_and_decompose(self, screenshot, command: str) -> TaskDecomposition:
+            return TaskDecomposition(
+                overall_goal=command,
+                tracks=[
+                    TaskTrack(track_id="track_1", name="Mail", goal="Open Mail and type recipient", reasoning="app 1"),
+                    TaskTrack(track_id="track_2", name="Music", goal="Open Music and play song", depends_on=["track_1"], reasoning="app 2"),
+                ],
+            )
+
+        def plan_actions(self, screenshot, command: str, **kwargs) -> ActionPlan:
+            seen_zones.append(kwargs.get("assigned_zone"))
+            if "Mail" in command:
+                return ActionPlan(
+                    overall_goal=command,
+                    steps=[
+                        ActionCommand(action=ActionType.CLICK, x=100, y=950, target_description="Mail icon in Dock", reasoning="launch"),
+                        ActionCommand(action=ActionType.TYPE, text="a@b.com", target_description="To field", reasoning="recipient"),
+                    ],
+                )
+            return ActionPlan(
+                overall_goal=command,
+                steps=[
+                    ActionCommand(action=ActionType.CLICK, x=200, y=950, target_description="Music icon in Dock", reasoning="launch"),
+                ],
+            )
+
+        def validate_action(self, before, after, command: str, action: ActionCommand, **kwargs) -> ValidationResult:
+            return ValidationResult(success=True, reason="ok")
+
+        def check_goal_complete(self, screenshot, command: str, completed_steps: list[ActionCommand]) -> GoalCheckResult:
+            return GoalCheckResult(complete=True, reason="task complete")
+
+    class RecordingExecutor(ActionExecutor):
+        def execute(self, command: ActionCommand) -> ExecutionOutcome:
+            events.append(f"exec:{command.action.value}:{command.target_description}")
+            return ExecutionOutcome(executed=True, dry_run=True, message="ok")
+
+    def fake_maximize(reason: str = "") -> int:
+        events.append(f"maximize:{reason}")
+        return 1
+
+    def fake_minimize(reason: str = "") -> list[str]:
+        events.append(f"minimize:{reason}")
+        if "track_1" in reason:
+            return ["Mail"]
+        if "track_2" in reason:
+            return ["Music"]
+        return []
+
+    def fake_restore(apps: list[str], reason: str = "") -> int:
+        events.append(f"restore:{','.join(apps)}")
+        return len(apps)
+
+    def forbidden_mid_tile(reason: str = "") -> int:
+        raise AssertionError(f"Mid-task tiling should NOT run in sequential mode: {reason}")
+
+    runner = ParallelExecutor(
+        config=cfg,
+        brain=SequentialBrain(),
+        executor=RecordingExecutor(dry_run=True),
+        screenshot_fn=lambda: make_placeholder_screenshot(200, 120),
+        sleep_fn=lambda _: None,
+        window_layout_fn=forbidden_mid_tile,
+        maximize_window_fn=fake_maximize,
+        minimize_windows_fn=fake_minimize,
+        restore_and_tile_fn=fake_restore,
+    )
+
+    summary = runner.run("Open Mail and send email, then open Music and play song")
+    assert summary.success is True
+    assert len(summary.tracks) == 2
+    assert all(zone is None for zone in seen_zones)
+
+    # Strict ordering: clean start -> Mail full task (maximize after Dock launch) -> minimize Mail -> Music -> minimize Music -> restore & tile [Mail, Music]
+    assert events == [
+        "minimize:initial clean desktop",
+        "exec:click:Mail icon in Dock",
+        "maximize:after click: Mail icon in Dock",
+        "exec:type:To field",
+        "minimize:after track_1 (Mail)",
+        "exec:click:Music icon in Dock",
+        "maximize:after click: Music icon in Dock",
+        "minimize:after track_2 (Music)",
+        "restore:Mail,Music",
+    ]
+
+
+def test_sequential_mode_stops_before_next_task_on_failure(tmp_path: Path):
+    cfg = _make_config(tmp_path)  # default execution_mode="sequential"
+    started: list[str] = []
+    restored: list[list[str]] = []
+
+    class FailingFirstBrain:
+        def transcribe_audio(self, audio_bytes: bytes, mime_type: str = "audio/wav") -> str:
+            return "Mail then Music"
+
+        def analyze_and_decompose(self, screenshot, command: str) -> TaskDecomposition:
+            return TaskDecomposition(
+                overall_goal=command,
+                tracks=[
+                    TaskTrack(track_id="track_1", name="Mail", goal="Send mail", reasoning="first"),
+                    TaskTrack(track_id="track_2", name="Music", goal="Play music", depends_on=["track_1"], reasoning="second"),
+                ],
+            )
+
+        def plan_actions(self, screenshot, command: str, **kwargs) -> ActionPlan:
+            started.append(command)
+            return ActionPlan(
+                overall_goal=command,
+                steps=[
+                    ActionCommand(
+                        action=ActionType.CANNOT_COMPLETE,
+                        failure_category="insufficient_info",
+                        target_description="Mail",
+                        reasoning="Missing recipient address",
+                    )
+                ],
+            )
+
+        def validate_action(self, before, after, command: str, action: ActionCommand, **kwargs) -> ValidationResult:
+            return ValidationResult(success=False, reason="fail")
+
+        def check_goal_complete(self, screenshot, command: str, completed_steps: list[ActionCommand]) -> GoalCheckResult:
+            return GoalCheckResult(complete=False, reason="not done")
+
+    runner = ParallelExecutor(
+        config=cfg,
+        brain=FailingFirstBrain(),
+        executor=ActionExecutor(dry_run=True),
+        screenshot_fn=lambda: make_placeholder_screenshot(200, 120),
+        sleep_fn=lambda _: None,
+        maximize_window_fn=lambda reason="": 0,
+        minimize_windows_fn=lambda reason="": [],
+        restore_and_tile_fn=lambda apps, reason="": (restored.append(apps) or 0),
+    )
+
+    summary = runner.run("Send mail then play music")
+    assert summary.success is False
+    assert started == ["Send mail"]  # NEVER started Music!
+    assert restored == []
+    assert summary.tracks[0].success is False
+    assert summary.tracks[1].success is False
+    assert "Not started" in summary.tracks[1].final_message
 
 
 def test_call_with_retry_respects_api_concurrency_semaphore(tmp_path: Path):

@@ -548,5 +548,43 @@ def test_should_tile_after_only_triggers_on_window_events():
     )
 
 
+def test_agent_retries_ambiguous_screenshot_before_succeeding(tmp_path: Path):
+    cfg = _make_config(tmp_path, max_retries=0)
+    layout_calls: list[str] = []
+    click_mail = ActionCommand(
+        action=ActionType.CLICK, x=400, y=500, target_description="Send button", reasoning="Send email"
+    )
+    brain = ScriptedMultiStepBrain(
+        plans=[
+            ActionPlan(
+                overall_goal="Send email",
+                steps=[
+                    ActionCommand(
+                        action=ActionType.CANNOT_COMPLETE,
+                        failure_category="ambiguous_screenshot",
+                        target_description="Screen",
+                        reasoning="Popup partially overlapped button",
+                    )
+                ],
+            ),
+            ActionPlan(overall_goal="Send email", steps=[click_mail]),
+        ],
+        validations=[ValidationResult(success=True, reason="Email sent")],
+    )
+    agent = AuraAgent(
+        config=cfg,
+        brain=brain,
+        executor=ActionExecutor(dry_run=True, fallback_screen_size=(1440, 900)),
+        screenshot_fn=lambda: make_placeholder_screenshot(200, 120),
+        sleep_fn=lambda _: None,
+        window_layout_fn=lambda reason="": (layout_calls.append(reason) or 1),
+    )
+    summary = agent.run("Send the email")
+    assert summary.success is True
+    assert layout_calls == ["ambiguity retry"]
+    assert summary.completed_steps == [click_mail]
+
+
+
 
 

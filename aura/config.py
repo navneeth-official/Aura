@@ -24,13 +24,19 @@ class AuraConfig:
     runs_dir: Path = Path("runs")
     dry_run: bool = False
     save_artifacts: bool = True
+    # Execution mode: 'sequential' runs one task & one full-size window at a time,
+    # minimizes after each task, and tiles all windows only after every task completes.
+    execution_mode: str = "sequential"
+    max_ambiguity_retries: int = 3
     # Resilient API retry settings (api_max_retries=0 means retry indefinitely on 503/429/transient errors)
     api_max_retries: int = 0
     api_retry_base_seconds: float = 2.0
     api_retry_max_wait_seconds: float = 30.0
     api_concurrency_limit: int = 2
-    # Window management (exit fullscreen, keep Dock visible, tile open app windows for parallel visibility)
+    # Window management (maximize active task window, minimize between tasks, tile all at end)
     auto_tile_windows: bool = True
+    auto_maximize_active_window: bool = True
+    auto_minimize_between_tasks: bool = True
     menu_bar_reserve_px: int = 28
     dock_reserve_px: int = 84
     window_gap_px: int = 8
@@ -73,14 +79,21 @@ class AuraConfig:
         if retries < 0:
             raise ValueError("max_retries must be >= 0 (0 = retry indefinitely)")
 
+        execution_mode = os.getenv("EXECUTION_MODE", "sequential").strip().lower()
+        if execution_mode not in ("sequential", "parallel"):
+            raise ValueError(f"Invalid EXECUTION_MODE '{execution_mode}'. Use 'sequential' or 'parallel'.")
+
+        max_ambiguity_retries = max(0, int(os.getenv("MAX_AMBIGUITY_RETRIES", "3")))
+
         api_max_retries = int(os.getenv("API_MAX_RETRIES", "0"))
         if api_max_retries < 0:
             raise ValueError("api_max_retries must be >= 0 (0 = retry indefinitely)")
 
         api_concurrency_limit = max(1, int(os.getenv("API_CONCURRENCY_LIMIT", "2")))
 
-        auto_tile_raw = os.getenv("AUTO_TILE_WINDOWS", "true").strip().lower()
-        auto_tile_windows = auto_tile_raw not in ("0", "false", "no", "off")
+        def _env_bool(name: str, default: bool = True) -> bool:
+            raw = os.getenv(name, "true" if default else "false").strip().lower()
+            return raw not in ("0", "false", "no", "off")
 
         return cls(
             gemini_api_key=base_key,
@@ -96,11 +109,15 @@ class AuraConfig:
             runs_dir=runs_dir or Path(os.getenv("RUNS_DIR", "runs")),
             dry_run=dry_run,
             save_artifacts=save_artifacts,
+            execution_mode=execution_mode,
+            max_ambiguity_retries=max_ambiguity_retries,
             api_max_retries=api_max_retries,
             api_retry_base_seconds=float(os.getenv("API_RETRY_BASE_SECONDS", "2.0")),
             api_retry_max_wait_seconds=float(os.getenv("API_RETRY_MAX_WAIT_SECONDS", "30.0")),
             api_concurrency_limit=api_concurrency_limit,
-            auto_tile_windows=auto_tile_windows,
+            auto_tile_windows=_env_bool("AUTO_TILE_WINDOWS", True),
+            auto_maximize_active_window=_env_bool("AUTO_MAXIMIZE_ACTIVE_WINDOW", True),
+            auto_minimize_between_tasks=_env_bool("AUTO_MINIMIZE_BETWEEN_TASKS", True),
             menu_bar_reserve_px=int(os.getenv("MENU_BAR_RESERVE_PX", "28")),
             dock_reserve_px=int(os.getenv("DOCK_RESERVE_PX", "84")),
             window_gap_px=int(os.getenv("WINDOW_GAP_PX", "8")),

@@ -22,18 +22,27 @@ from aura.schemas import (
     TrackSummary,
 )
 from aura.screen import Screenshot, capture_screenshot
-from aura.window_manager import arrange_windows_visible, compute_normalized_zones
+from aura.window_manager import (
+    arrange_windows_visible,
+    compute_normalized_zones,
+    maximize_frontmost_window,
+    minimize_all_windows,
+    restore_and_tile_windows,
+)
 
 
 class ParallelExecutor:
-    """Decomposes a voice query into sequential tracks and runs independent tracks concurrently.
+    """Decomposes a voice query into ordered task tracks and executes them.
 
-    All Gemini calls (planning, validation, goal-checking) run truly in parallel across
-    independent tracks. Physical desktop input is serialized via a shared ``threading.Lock``,
-    screen mutations bump a shared ``ScreenState`` version so tracks never click stale
-    coordinates on the wrong window, each parallel track gets a non-overlapping screen zone
-    (and automatic resize/drag tiling above the Dock), and a final global goal audit verifies
-    EVERY clause of the user's original query before declaring ``success=True``.
+    In the default ``sequential`` mode:
+    - Completes ONE task/app 100% before starting the next (zero mixing/interleaving).
+    - Expands only the active task's app window to fill the usable screen during that task.
+    - Minimizes/hides the app window once its task finishes so no two windows compete.
+    - Stops immediately without skipping ahead if a task cannot complete.
+    - After ALL tasks finish, restores/un-minimizes every task app and tiles them side-by-side
+      so the user can confirm every task at a glance without reopening each app.
+
+    When ``config.execution_mode == 'parallel'``, runs independent tracks concurrently.
     """
 
     def __init__(
@@ -44,6 +53,9 @@ class ParallelExecutor:
         screenshot_fn: Callable[[], Screenshot] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         window_layout_fn: Callable[[str], int] | None = None,
+        maximize_window_fn: Callable[[str], int] | None = None,
+        minimize_windows_fn: Callable[[str], list[str]] | None = None,
+        restore_and_tile_fn: Callable[[list[str], str], int] | None = None,
     ) -> None:
         self.config = config
         self.brain = brain
@@ -55,6 +67,15 @@ class ParallelExecutor:
         self.sleep_fn = sleep_fn
         self.window_layout_fn = window_layout_fn or (
             lambda reason="": arrange_windows_visible(config, reason=reason)
+        )
+        self.maximize_window_fn = maximize_window_fn or (
+            lambda reason="": maximize_frontmost_window(config, reason=reason)
+        )
+        self.minimize_windows_fn = minimize_windows_fn or (
+            lambda reason="": minimize_all_windows(config, reason=reason)
+        )
+        self.restore_and_tile_fn = restore_and_tile_fn or (
+            lambda apps, reason="": restore_and_tile_windows(config, apps or None, reason=reason)
         )
 
     def _create_run_dir(self) -> Path | None:
@@ -74,7 +95,7 @@ class ParallelExecutor:
         return str(path)
 
     def run_from_audio(self, audio_bytes: bytes, mime_type: str = "audio/wav") -> RunSummary:
-        """Transcribe audio and execute the decomposed track graph."""
+        """Transcribe audio and execute the decomposed track sequence."""
         print("[i] Transcribing voice command...")
         transcript = self.brain.transcribe_audio(audio_bytes, mime_type=mime_type)
         print(f"[i] Transcript: {transcript}")
@@ -88,10 +109,11 @@ class ParallelExecutor:
         screen_state: ScreenState | None,
         *,
         assigned_zone: NormalizedBox | None = None,
-        is_parallel: bool,
+        window_fn: Callable[[str], int] | None = None,
+        label_prefix: str = "",
+        use_track_subdir: bool = False,
     ) -> TrackSummary:
-        track_dir = (run_dir / "tracks" / track.track_id) if (run_dir is not None and is_parallel) else run_dir
-        prefix = f"[{track.track_id} | {track.name}]" if is_parallel else ""
+        track_dir = (run_dir / "tracks" / track.track_id) if (run_dir is not None and use_track_subdir) else run_dir
         agent = AuraAgent(
             config=self.config,
             brain=self.brain,
@@ -100,9 +122,9 @@ class ParallelExecutor:
             sleep_fn=self.sleep_fn,
             input_lock=input_lock,
             screen_state=screen_state,
-            window_layout_fn=self.window_layout_fn,
+            window_layout_fn=window_fn if window_fn is not None else self.window_layout_fn,
             assigned_zone=assigned_zone,
-            log_prefix=prefix,
+            log_prefix=label_prefix,
             run_dir_override=track_dir,
         )
         summary = agent.run(track.goal)
@@ -117,8 +139,117 @@ class ParallelExecutor:
             run_dir=summary.run_dir,
         )
 
+    def _run_sequential(
+        self,
+        command: str,
+        tracks: list[TaskTrack],
+        run_dir: Path | None,
+        decomposition_path: str | None,
+    ) -> RunSummary:
+        total = len(tracks)
+        print(f"[sequential] Planned {total} sequential task(s) (one app/window at a time):")
+        for idx, track in enumerate(tracks, start=1):
+            print(f"  {idx}. {track.track_id}: {track.name} -> {track.goal}")
+
+        ordered_tracks: list[TrackSummary] = []
+        all_completed: list[ActionCommand] = []
+        all_attempts: list[AttemptRecord] = []
+        touched_apps: list[str] = []
+        seen_apps: set[str] = set()
+        failed_at: TrackSummary | None = None
+
+        for idx, track in enumerate(tracks, start=1):
+            if failed_at is not None:
+                ordered_tracks.append(
+                    TrackSummary(
+                        track_id=track.track_id,
+                        name=track.name,
+                        goal=track.goal,
+                        success=False,
+                        final_message=(
+                            f"Not started because previous task {failed_at.track_id} ({failed_at.name}) "
+                            "did not complete."
+                        ),
+                    )
+                )
+                continue
+
+            print(f"\n[sequential] === Task {idx}/{total}: {track.track_id} ({track.name}) ===")
+            print(f"[sequential] Goal: {track.goal}")
+
+            prefix = f"[task {idx}/{total} | {track.name}]" if total > 1 else ""
+            res = self._run_track(
+                track,
+                run_dir,
+                input_lock=None,
+                screen_state=None,
+                assigned_zone=None,
+                window_fn=self.maximize_window_fn,
+                label_prefix=prefix,
+                use_track_subdir=total > 1,
+            )
+            ordered_tracks.append(res)
+            all_completed.extend(res.completed_steps)
+            all_attempts.extend(res.attempts)
+
+            print(
+                f"[sequential] Finished task {idx}/{total}: {res.track_id} ({res.name}) "
+                f"success={res.success}: {res.final_message}"
+            )
+
+            # Minimize/hide this task's app window(s) before opening the next app
+            # (or before restoring all windows together at the end).
+            minimized = self.minimize_windows_fn(f"after {res.track_id} ({res.name})")
+            for app_name in minimized:
+                if app_name not in seen_apps:
+                    seen_apps.add(app_name)
+                    touched_apps.append(app_name)
+
+            if not res.success:
+                failed_at = res
+                print(
+                    f"[sequential] Stopping before remaining tasks because {res.track_id} ({res.name}) "
+                    "did not complete."
+                )
+
+        all_ok = all(ts.success for ts in ordered_tracks)
+        succeeded_count = sum(1 for ts in ordered_tracks if ts.success)
+
+        # After ALL tasks complete, restore every task window and tile them for one-glance confirmation
+        if all_ok and total > 0:
+            print("\n[window] All tasks completed! Restoring and arranging all windows for final review...")
+            self.restore_and_tile_fn(touched_apps, "final overview of all completed tasks")
+
+        if all_ok:
+            final_message = (
+                f"Successfully completed all {total}/{total} sequential task(s) "
+                f"({len(all_completed)} total subtask(s))."
+            )
+        else:
+            final_message = (
+                f"Incomplete — {succeeded_count}/{total} task(s) completed sequentially. "
+                + (
+                    f"Stopped at {failed_at.track_id} ({failed_at.name}): {failed_at.final_message}"
+                    if failed_at is not None
+                    else ""
+                )
+            )
+
+        summary = RunSummary(
+            transcript=command,
+            success=all_ok,
+            completed_steps=all_completed,
+            attempts=all_attempts,
+            tracks=ordered_tracks,
+            decomposition_file=decomposition_path,
+            final_message=final_message,
+            run_dir=str(run_dir) if run_dir is not None else None,
+        )
+        self._save_text(run_dir, "run_summary.json", summary.model_dump_json(indent=2) + "\n")
+        return summary
+
     def run(self, command: str) -> RunSummary:
-        """Analyze command into tracks, keep windows visible, execute concurrently, and audit full goal."""
+        """Analyze command into tasks and execute sequentially (default) or concurrently."""
         command = command.strip()
         if not command:
             raise ValueError("Command text cannot be empty.")
@@ -126,12 +257,18 @@ class ParallelExecutor:
         run_dir = self._create_run_dir()
         self._save_text(run_dir, "transcript.txt", command + "\n")
 
-        # Start from a clean, non-fullscreen desktop so Dock and active apps are visible
-        if self.window_layout_fn is not None:
+        if self.config.execution_mode == "sequential":
+            # Start with a clean desktop (Dock visible, no competing open windows)
+            self.minimize_windows_fn("initial clean desktop")
+        elif self.window_layout_fn is not None:
             self.window_layout_fn("initial desktop setup")
 
         initial_shot = self.screenshot_fn()
-        print("[analyzer] Analyzing command for parallel execution tracks...")
+        print(
+            "[analyzer] Breaking command into ordered sequential task(s)..."
+            if self.config.execution_mode == "sequential"
+            else "[analyzer] Analyzing command for parallel execution tracks..."
+        )
         decomposition = self.brain.analyze_and_decompose(initial_shot, command)
         decomposition_path = self._save_text(
             run_dir,
@@ -150,6 +287,9 @@ class ParallelExecutor:
                     reasoning="Fallback single track.",
                 )
             ]
+
+        if self.config.execution_mode == "sequential":
+            return self._run_sequential(command, tracks, run_dir, decomposition_path)
 
         is_parallel = len(tracks) > 1
         zones = (
@@ -175,7 +315,7 @@ class ParallelExecutor:
 
         # Single-track fast path (AuraAgent already runs goal_check internally)
         if not is_parallel:
-            track_summary = self._run_track(tracks[0], run_dir, None, None, is_parallel=False)
+            track_summary = self._run_track(tracks[0], run_dir, None, None)
             summary = RunSummary(
                 transcript=command,
                 success=track_summary.success,
@@ -230,7 +370,8 @@ class ParallelExecutor:
                         input_lock,
                         screen_state,
                         assigned_zone=zone_by_track.get(tid),
-                        is_parallel=True,
+                        label_prefix=f"[{track.track_id} | {track.name}]",
+                        use_track_subdir=True,
                     )
                     running[fut] = tid
 
@@ -295,7 +436,8 @@ class ParallelExecutor:
                     run_dir,
                     input_lock,
                     screen_state,
-                    is_parallel=True,
+                    label_prefix="[track_followup | Remaining work]",
+                    use_track_subdir=True,
                 )
                 ordered_tracks.append(followup_summary)
                 all_completed.extend(followup_summary.completed_steps)
@@ -332,3 +474,6 @@ class ParallelExecutor:
         )
         self._save_text(run_dir, "run_summary.json", summary.model_dump_json(indent=2) + "\n")
         return summary
+
+
+SequentialExecutor = ParallelExecutor

@@ -19,6 +19,7 @@ from aura.schemas import (
     FailureContext,
     NormalizedBox,
     RunSummary,
+    ValidationResult,
 )
 from aura.screen import Screenshot, capture_screenshot
 
@@ -171,6 +172,7 @@ class AuraAgent:
         final_message = ""
 
         failure_rounds = 0
+        ambiguity_retries = 0
         round_num = 0
         unlimited_retries = self.config.max_retries == 0
         max_rounds = None if unlimited_retries else (self.config.max_retries + 20)
@@ -298,6 +300,31 @@ class AuraAgent:
                                 last_after_shot = before
                                 break
                             category = step.failure_category or "ambiguous_screenshot"
+                            if (
+                                step.failure_category == "ambiguous_screenshot"
+                                and ambiguity_retries < self.config.max_ambiguity_retries
+                            ):
+                                ambiguity_retries += 1
+                                self._log(
+                                    f"[iv] Ambiguous screenshot reported ({ambiguity_retries}/{self.config.max_ambiguity_retries}); "
+                                    "refreshing view and retrying before moving on..."
+                                )
+                                if self.window_layout_fn is not None:
+                                    self.window_layout_fn("ambiguity retry")
+                                if not self.config.dry_run:
+                                    self.sleep_fn(1.0)
+                                last_after_shot = self.screenshot_fn()
+                                failure_context = FailureContext(
+                                    failed_step=step,
+                                    validation=ValidationResult(
+                                        success=False,
+                                        reason=step.reasoning,
+                                        suggestion="Re-inspect the refreshed full-size screenshot and continue completing this task.",
+                                    ),
+                                    remaining_steps=[],
+                                )
+                                needs_reground = True
+                                break
                             success = False
                             final_message = f"Cannot complete ({category}): {step.reasoning}"
                             aborted = True
