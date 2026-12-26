@@ -254,3 +254,36 @@ def test_parallel_executor_global_audit_spawns_followup_and_tiles(tmp_path: Path
     assert "initial desktop setup" in tile_calls
     assert "final global audit" in tile_calls
 
+
+def test_call_with_retry_respects_api_concurrency_semaphore(tmp_path: Path):
+    client = object.__new__(GeminiClient)
+    client.config = _make_config(tmp_path)
+    client._sleep_fn = lambda _: None
+    client._api_semaphore = threading.Semaphore(2)
+
+    guard = threading.Lock()
+    active = 0
+    max_active = 0
+
+    def slow_call():
+        nonlocal active, max_active
+        with guard:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.05)
+        with guard:
+            active -= 1
+        return "ok"
+
+    threads = [
+        threading.Thread(target=lambda: client._call_with_retry("plan_actions", slow_call))
+        for _ in range(5)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=3.0)
+
+    assert max_active == 2
+
+

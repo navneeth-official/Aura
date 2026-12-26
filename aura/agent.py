@@ -35,16 +35,24 @@ class ScreenState:
 
 
 def _should_tile_after(step: ActionCommand) -> bool:
-    """Return True when a subtask may have opened, switched, maximized, or closed an app window."""
-    if step.action in (ActionType.DOUBLE_CLICK, ActionType.CLICK):
-        desc = (step.target_description + " " + step.reasoning).lower()
-        return any(
-            word in desc
-            for word in ("dock", "open ", "launch", "app", "close", "quit", "fullscreen", "window", "finder")
-        )
+    """Return True only when a subtask is likely to open, close, compose, or change a window."""
     if step.action == ActionType.HOTKEY and step.keys:
         lower_keys = {k.strip().lower() for k in step.keys}
-        return bool(lower_keys & {"q", "w", "m", "f"})
+        return bool(lower_keys & {"q", "w", "m", "f", "n"})
+    if step.action == ActionType.DOUBLE_CLICK:
+        return True
+    if step.action == ActionType.CLICK:
+        desc = (step.target_description + " " + step.reasoning).lower()
+        # Avoid dragging/re-tiling on routine in-app clicks (tabs, photos, dismiss menu, input fields)
+        if any(
+            skip in desc
+            for skip in ("dismiss", "empty space", "tab", "photo", "sidebar", "library", "song", "search bar", "to field", "subject", "address bar")
+        ):
+            return False
+        return any(
+            word in desc
+            for word in ("dock", "launch", "open ", "compose", "new message", "profile", "close button", "fullscreen", "quit")
+        )
     return False
 
 

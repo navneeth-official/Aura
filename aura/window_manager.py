@@ -1,4 +1,4 @@
-"""Window layout manager: exits fullscreen, tiles open apps above the Dock, and falls back to mouse drag."""
+"""Window layout manager: exits fullscreen, keeps all 4 edges on screen above the Dock, and handles popups/compose windows."""
 
 from __future__ import annotations
 
@@ -24,6 +24,26 @@ class WindowBounds:
 
     def as_tuple(self) -> tuple[int, int, int, int]:
         return (self.x, self.y, self.width, self.height)
+
+
+@dataclass(frozen=True)
+class WindowInfo:
+    """Metadata for a single visible standard OS window."""
+
+    app_name: str
+    window_index: int  # 1-based macOS Accessibility window index
+    title: str
+    bounds: WindowBounds
+    is_secondary: bool = False  # True for compose sheets / dialogs / extra windows
+
+
+# Per-process cache so we don't repeatedly drag windows that already hit an app's minimum size
+_MIN_SIZE_CACHE: dict[tuple[str, int], tuple[int, int]] = {}
+
+
+def reset_window_cache() -> None:
+    """Clear cached minimum-size measurements (useful between tests or major layout resets)."""
+    _MIN_SIZE_CACHE.clear()
 
 
 def compute_window_layout(
@@ -98,6 +118,51 @@ def compute_normalized_zones(
     return zones
 
 
+def clamp_bounds_to_screen(
+    bounds: WindowBounds,
+    screen_width: int,
+    screen_height: int,
+    *,
+    menu_bar_height: int = 28,
+    dock_height: int = 84,
+    gap: int = 8,
+) -> WindowBounds:
+    """Shift/clamp a window rectangle so ALL 4 edges stay strictly visible above the Dock."""
+    usable_x = gap
+    usable_y = menu_bar_height + gap
+    usable_w = max(200, screen_width - 2 * gap)
+    usable_h = max(200, screen_height - menu_bar_height - dock_height - 2 * gap)
+
+    w = min(bounds.width, usable_w)
+    h = min(bounds.height, usable_h)
+
+    max_x = usable_x + usable_w - w
+    max_y = usable_y + usable_h - h
+
+    x = max(usable_x, min(max_x, bounds.x))
+    y = max(usable_y, min(max_y, bounds.y))
+    return WindowBounds(x=x, y=y, width=w, height=h)
+
+
+def is_offscreen(
+    bounds: WindowBounds,
+    screen_width: int,
+    screen_height: int,
+    *,
+    menu_bar_height: int = 28,
+    dock_height: int = 84,
+    gap: int = 8,
+    tolerance: int = 12,
+) -> bool:
+    """Return True if any of the window's 4 edges falls outside the visible area above the Dock."""
+    return (
+        bounds.x < gap - tolerance
+        or bounds.y < menu_bar_height + gap - tolerance
+        or bounds.x + bounds.width > screen_width - gap + tolerance
+        or bounds.y + bounds.height > screen_height - dock_height - gap + tolerance
+    )
+
+
 def bounds_match(actual: WindowBounds, target: WindowBounds, tolerance: int = 40) -> bool:
     """Return True if actual window bounds are close enough to the target tile slot."""
     return (
@@ -117,6 +182,26 @@ def _clamp_safe(x: int, y: int, screen_w: int, screen_h: int) -> tuple[int, int]
     return cx, cy
 
 
+def _perform_drag(
+    gui_backend: Any,
+    start_x: int,
+    start_y: int,
+    end_x: int,
+    end_y: int,
+    *,
+    move_duration: float,
+    drag_duration: float,
+    sleep_fn,
+) -> None:
+    gui_backend.moveTo(start_x, start_y, duration=move_duration)
+    sleep_fn(0.05)
+    gui_backend.mouseDown(x=start_x, y=start_y, button="left")
+    sleep_fn(0.05)
+    gui_backend.moveTo(end_x, end_y, duration=drag_duration)
+    sleep_fn(0.05)
+    gui_backend.mouseUp(x=end_x, y=end_y, button="left")
+
+
 def drag_window_to_bounds(
     current: WindowBounds,
     target: WindowBounds,
@@ -128,63 +213,129 @@ def drag_window_to_bounds(
     drag_duration: float = 0.35,
     sleep_fn=time.sleep,
 ) -> None:
-    """Manually drag a window's titlebar to move it, then its bottom-right corner to resize it."""
+    """Manually drag a window's visible titlebar and corner to reach target bounds.
+
+    When moving first would push the bottom-right corner offscreen (e.g., shrinking
+    a wide window and moving it right), the corner resize runs BEFORE the titlebar
+    move while the corner is still visible.
+    """
     if gui_backend is None:
         import pyautogui
 
         pyautogui.FAILSAFE = True
         gui_backend = pyautogui
 
-    # 1. Move window by grabbing center of titlebar (14px below top edge)
-    title_start_x, title_start_y = _clamp_safe(
-        current.x + current.width // 2,
-        current.y + 14,
-        screen_width,
-        screen_height,
-    )
     dx = target.x - current.x
     dy = target.y - current.y
-    title_end_x, title_end_y = _clamp_safe(
-        title_start_x + dx,
-        title_start_y + dy,
-        screen_width,
-        screen_height,
+    needs_move = abs(dx) > 12 or abs(dy) > 12
+    needs_resize = abs(target.width - current.width) > 24 or abs(target.height - current.height) > 24
+
+    def _is_corner_visible(bx: int, by: int, bw: int, bh: int) -> bool:
+        cx = bx + bw - 3
+        cy = by + bh - 3
+        return 4 < cx < screen_width - 2 and 4 < cy < screen_height - 2
+
+    eff = current
+    did_resize = False
+    resize_first = (
+        needs_resize
+        and needs_move
+        and _is_corner_visible(eff.x, eff.y, eff.width, eff.height)
+        and not _is_corner_visible(eff.x + dx, eff.y + dy, eff.width, eff.height)
     )
 
-    if abs(dx) > 12 or abs(dy) > 12:
-        gui_backend.moveTo(title_start_x, title_start_y, duration=move_duration)
-        sleep_fn(0.05)
-        gui_backend.mouseDown(x=title_start_x, y=title_start_y, button="left")
-        sleep_fn(0.05)
-        gui_backend.moveTo(title_end_x, title_end_y, duration=drag_duration)
-        sleep_fn(0.05)
-        gui_backend.mouseUp(x=title_end_x, y=title_end_y, button="left")
+    if resize_first:
+        corner_start_x, corner_start_y = _clamp_safe(
+            eff.x + eff.width - 3,
+            eff.y + eff.height - 3,
+            screen_width,
+            screen_height,
+        )
+        corner_end_x, corner_end_y = _clamp_safe(
+            eff.x + target.width - 3,
+            eff.y + target.height - 3,
+            screen_width,
+            screen_height,
+        )
+        if abs(corner_end_x - corner_start_x) > 16 or abs(corner_end_y - corner_start_y) > 16:
+            _perform_drag(
+                gui_backend,
+                corner_start_x,
+                corner_start_y,
+                corner_end_x,
+                corner_end_y,
+                move_duration=move_duration,
+                drag_duration=drag_duration,
+                sleep_fn=sleep_fn,
+            )
+            sleep_fn(0.1)
+            eff = WindowBounds(
+                x=eff.x,
+                y=eff.y,
+                width=max(1, corner_end_x - eff.x + 3),
+                height=max(1, corner_end_y - eff.y + 3),
+            )
+            did_resize = True
+
+    # Move via the VISIBLE portion of the titlebar so we never click offscreen pixels
+    if needs_move:
+        visible_left = max(4, eff.x)
+        visible_right = min(screen_width - 4, eff.x + eff.width)
+        title_start_x, title_start_y = _clamp_safe(
+            (visible_left + visible_right) // 2,
+            eff.y + 14,
+            screen_width,
+            screen_height,
+        )
+        title_end_x, title_end_y = _clamp_safe(
+            title_start_x + dx,
+            title_start_y + dy,
+            screen_width,
+            screen_height,
+        )
+        _perform_drag(
+            gui_backend,
+            title_start_x,
+            title_start_y,
+            title_end_x,
+            title_end_y,
+            move_duration=move_duration,
+            drag_duration=drag_duration,
+            sleep_fn=sleep_fn,
+        )
         sleep_fn(0.1)
+        eff = WindowBounds(x=eff.x + dx, y=eff.y + dy, width=eff.width, height=eff.height)
 
-    # 2. Resize window by grabbing its bottom-right corner after the move
-    post_x = current.x + dx
-    post_y = current.y + dy
-    corner_start_x, corner_start_y = _clamp_safe(
-        post_x + current.width - 3,
-        post_y + current.height - 3,
-        screen_width,
-        screen_height,
+    # Post-move resize (either normal move-first order, or finishing a clamped resize-first)
+    still_needs_resize = (
+        (not did_resize and needs_resize)
+        or abs(target.width - eff.width) > 24
+        or abs(target.height - eff.height) > 24
     )
-    corner_end_x, corner_end_y = _clamp_safe(
-        target.x + target.width - 3,
-        target.y + target.height - 3,
-        screen_width,
-        screen_height,
-    )
-
-    if abs(corner_end_x - corner_start_x) > 16 or abs(corner_end_y - corner_start_y) > 16:
-        gui_backend.moveTo(corner_start_x, corner_start_y, duration=move_duration)
-        sleep_fn(0.05)
-        gui_backend.mouseDown(x=corner_start_x, y=corner_start_y, button="left")
-        sleep_fn(0.05)
-        gui_backend.moveTo(corner_end_x, corner_end_y, duration=drag_duration)
-        sleep_fn(0.05)
-        gui_backend.mouseUp(x=corner_end_x, y=corner_end_y, button="left")
+    if still_needs_resize and _is_corner_visible(eff.x, eff.y, eff.width, eff.height):
+        corner_start_x, corner_start_y = _clamp_safe(
+            eff.x + eff.width - 3,
+            eff.y + eff.height - 3,
+            screen_width,
+            screen_height,
+        )
+        corner_end_x, corner_end_y = _clamp_safe(
+            target.x + target.width - 3,
+            target.y + target.height - 3,
+            screen_width,
+            screen_height,
+        )
+        if abs(corner_end_x - corner_start_x) > 16 or abs(corner_end_y - corner_start_y) > 16:
+            _perform_drag(
+                gui_backend,
+                corner_start_x,
+                corner_start_y,
+                corner_end_x,
+                corner_end_y,
+                move_duration=move_duration,
+                drag_duration=drag_duration,
+                sleep_fn=sleep_fn,
+            )
 
 
 def _get_logical_screen_size() -> tuple[int, int] | None:
@@ -220,41 +371,88 @@ def _run_osascript(script: str, timeout: float = 5.0, *, label: str = "osascript
 _IGNORED_MACOS_APPS = ("Terminal", "iTerm2", "Warp", "Alacritty", "kitty")
 
 
-def _list_visible_macos_apps() -> list[str]:
-    """Return names of visible foreground-capable macOS GUI apps that have at least one window."""
+def _list_standard_windows_macos() -> list[WindowInfo]:
+    """List visible standard GUI windows across non-terminal apps (including Compose/dialogs)."""
     ignored = ", ".join(f'"{name}"' for name in _IGNORED_MACOS_APPS)
     script = f'''
     set ignoredApps to {{{ignored}}}
-    set resultNames to {{}}
+    set rows to {{}}
     tell application "System Events"
         set procs to every application process whose background only is false and visible is true
         repeat with p in procs
             set appName to name of p
             if ignoredApps does not contain appName then
                 try
-                    if (count of windows of p) > 0 then
-                        set end of resultNames to appName
-                    end if
+                    set winCount to count of windows of p
+                    repeat with i from 1 to winCount
+                        try
+                            set w to window i
+                            set sr to ""
+                            try
+                                set sr to value of attribute "AXSubrole" of w
+                            end try
+                            if sr is "" or sr is "AXStandardWindow" or sr is "AXDialog" then
+                                set {{px, py}} to position of w
+                                set {{sw, sh}} to size of w
+                                if sw >= 260 and sh >= 180 then
+                                    set wtitle to ""
+                                    try
+                                        set wtitle to name of w
+                                    end try
+                                    set end of rows to (appName & "\t" & (i as string) & "\t" & (px as string) & "\t" & (py as string) & "\t" & (sw as string) & "\t" & (sh as string) & "\t" & wtitle)
+                                end if
+                            end if
+                        end try
+                    end repeat
                 end try
             end if
         end repeat
     end tell
-    set AppleScript's text item delimiters to "|||"
-    return resultNames as string
+    set AppleScript's text item delimiters to linefeed
+    return rows as string
     '''
-    raw = _run_osascript(script, label="list_apps")
+    raw = _run_osascript(script, label="list_windows")
     if not raw:
         return []
-    return [name.strip() for name in raw.split("|||") if name.strip()]
+
+    windows: list[WindowInfo] = []
+    seen_apps: dict[str, int] = {}
+    for line in raw.splitlines():
+        parts = line.split("\t", 6)
+        if len(parts) < 6:
+            continue
+        try:
+            app_name = parts[0].strip()
+            win_idx = int(parts[1].strip())
+            px = int(float(parts[2].strip()))
+            py = int(float(parts[3].strip()))
+            sw = int(float(parts[4].strip()))
+            sh = int(float(parts[5].strip()))
+            title = parts[6].strip() if len(parts) > 6 else ""
+        except ValueError:
+            continue
+        if not app_name or sw <= 0 or sh <= 0:
+            continue
+        seen_apps[app_name] = seen_apps.get(app_name, 0) + 1
+        windows.append(
+            WindowInfo(
+                app_name=app_name,
+                window_index=win_idx,
+                title=title,
+                bounds=WindowBounds(x=px, y=py, width=sw, height=sh),
+                is_secondary=seen_apps[app_name] > 1,
+            )
+        )
+    return windows
 
 
-def _get_window_bounds_macos(app_name: str) -> WindowBounds | None:
+def _get_window_bounds_macos(app_name: str, window_index: int = 1) -> WindowBounds | None:
     safe_name = app_name.replace('"', '\\"')
     script = f'''
     tell application "System Events"
         tell process "{safe_name}"
-            if (count of windows) > 0 then
-                set w to window 1
+            if (count of windows) >= {window_index} then
+                set w to window {window_index}
                 set {{px, py}} to position of w
                 set {{sw, sh}} to size of w
                 return (px as string) & "," & (py as string) & "," & (sw as string) & "," & (sh as string)
@@ -263,7 +461,7 @@ def _get_window_bounds_macos(app_name: str) -> WindowBounds | None:
     end tell
     return ""
     '''
-    raw = _run_osascript(script, label=f"bounds:{app_name}")
+    raw = _run_osascript(script, label=f"bounds:{app_name}#{window_index}")
     if not raw:
         return None
     try:
@@ -275,16 +473,39 @@ def _get_window_bounds_macos(app_name: str) -> WindowBounds | None:
     return None
 
 
+def _apply_osascript_bounds(app_name: str, window_index: int, target: WindowBounds) -> None:
+    safe_name = app_name.replace('"', '\\"')
+    # Set size FIRST, then position, then size again so macOS doesn't clamp wide windows offscreen
+    script = f'''
+    tell application "System Events"
+        tell process "{safe_name}"
+            if (count of windows) >= {window_index} then
+                set w to window {window_index}
+                try
+                    set size of w to {{{target.width}, {target.height}}}
+                end try
+                try
+                    set position of w to {{{target.x}, {target.y}}}
+                end try
+                try
+                    set size of w to {{{target.width}, {target.height}}}
+                end try
+            end if
+        end tell
+    end tell
+    '''
+    _run_osascript(script, label=f"tile:{app_name}#{window_index}")
+
+
 def arrange_windows_visible(
     config: AuraConfig,
     *,
     reason: str = "",
 ) -> int:
-    """Exit fullscreen on visible apps and tile them side-by-side above the Dock.
+    """Exit fullscreen, tile primary app windows, and keep ALL 4 edges of every window (including Compose/dialogs) on screen.
 
-    Uses macOS System Events (`size -> position -> size` so wide windows don't clamp offscreen),
-    checks the resulting bounds, and falls back to real manual mouse dragging when an app resists
-    scripted resizing. Never raises so window tiling cannot crash task execution.
+    Returns the number of windows that were ACTUALLY moved or resized (0 if nothing changed,
+    so callers do not falsely invalidate parallel tracks' screenshots).
     """
     if not config.auto_tile_windows or config.dry_run:
         return 0
@@ -296,7 +517,7 @@ def arrange_windows_visible(
         return 0
     width, height = screen
 
-    # Step 1: exit fullscreen on every visible app so Dock and desktop are always reachable
+    # Step 1: exit fullscreen on every visible app so Dock and desktop stay reachable
     exit_fs_script = '''
     tell application "System Events"
         set procs to every application process whose background only is false and visible is true
@@ -315,13 +536,15 @@ def arrange_windows_visible(
     '''
     _run_osascript(exit_fs_script, label="exit_fullscreen")
 
-    # Step 2: compute grid slots leaving room for menu bar and Dock
-    apps = _list_visible_macos_apps()
-    if not apps:
+    windows = _list_standard_windows_macos()
+    if not windows:
         return 0
 
+    primary_windows = [w for w in windows if not w.is_secondary]
+    secondary_windows = [w for w in windows if w.is_secondary]
+
     slots = compute_window_layout(
-        len(apps),
+        len(primary_windows),
         width,
         height,
         menu_bar_height=config.menu_bar_reserve_px,
@@ -329,59 +552,118 @@ def arrange_windows_visible(
         gap=config.window_gap_px,
     )
 
-    arranged = 0
+    changed = 0
     dragged = 0
-    for app_name, slot in zip(apps, slots):
-        safe_name = app_name.replace('"', '\\"')
-        # Set size FIRST, then position, then size again to avoid macOS clamping wide windows
-        resize_script = f'''
-        tell application "System Events"
-            tell process "{safe_name}"
-                if (count of windows) > 0 then
-                    set w to window 1
-                    try
-                        set size of w to {{{slot.width}, {slot.height}}}
-                    end try
-                    try
-                        set position of w to {{{slot.x}, {slot.y}}}
-                    end try
-                    try
-                        set size of w to {{{slot.width}, {slot.height}}}
-                    end try
-                end if
-            end tell
-        end tell
-        '''
-        _run_osascript(resize_script, label=f"tile:{app_name}")
 
-        actual = _get_window_bounds_macos(app_name)
-        if actual is not None and not bounds_match(actual, slot):
-            # App ignored scripted resize/move — physically drag titlebar & bottom-right corner
+    # Arrange primary app windows into grid slots, clamping strictly inside all 4 screen edges
+    for win, raw_slot in zip(primary_windows, slots):
+        cache_key = (win.app_name, win.window_index)
+        known_min = _MIN_SIZE_CACHE.get(cache_key)
+        desired_w = max(raw_slot.width, known_min[0]) if known_min else raw_slot.width
+        desired_h = max(raw_slot.height, known_min[1]) if known_min else raw_slot.height
+        target = clamp_bounds_to_screen(
+            WindowBounds(x=raw_slot.x, y=raw_slot.y, width=desired_w, height=desired_h),
+            width,
+            height,
+            menu_bar_height=config.menu_bar_reserve_px,
+            dock_height=config.dock_reserve_px,
+            gap=config.window_gap_px,
+        )
+
+        # Skip if already cleanly placed inside target and all 4 edges are visible
+        if bounds_match(win.bounds, target, tolerance=32) and not is_offscreen(
+            win.bounds,
+            width,
+            height,
+            menu_bar_height=config.menu_bar_reserve_px,
+            dock_height=config.dock_reserve_px,
+            gap=config.window_gap_px,
+        ):
+            continue
+
+        _apply_osascript_bounds(win.app_name, win.window_index, target)
+        actual = _get_window_bounds_macos(win.app_name, win.window_index) or win.bounds
+
+        # Record true OS-enforced minimum size if app refused to shrink to raw_slot
+        if actual.width > raw_slot.width + 20 or actual.height > raw_slot.height + 20:
+            _MIN_SIZE_CACHE[cache_key] = (
+                max(raw_slot.width, actual.width),
+                max(raw_slot.height, actual.height),
+            )
+            # Re-clamp position so ALL 4 edges stay strictly visible even at the app's minimum size!
+            clamped_target = clamp_bounds_to_screen(
+                WindowBounds(x=raw_slot.x, y=raw_slot.y, width=actual.width, height=actual.height),
+                width,
+                height,
+                menu_bar_height=config.menu_bar_reserve_px,
+                dock_height=config.dock_reserve_px,
+                gap=config.window_gap_px,
+            )
+            if not bounds_match(actual, clamped_target, tolerance=20):
+                _apply_osascript_bounds(win.app_name, win.window_index, clamped_target)
+                actual = _get_window_bounds_macos(win.app_name, win.window_index) or actual
+            target = clamped_target
+
+        # Fall back to manual mouse drag ONLY if a window is still genuinely offscreen or misplaced
+        if is_offscreen(
+            actual,
+            width,
+            height,
+            menu_bar_height=config.menu_bar_reserve_px,
+            dock_height=config.dock_reserve_px,
+            gap=config.window_gap_px,
+        ) or not bounds_match(actual, target, tolerance=48):
             print(
-                f"[window] Dragging '{app_name}' manually from {actual.as_tuple()} to {slot.as_tuple()}..."
+                f"[window] Dragging '{win.app_name}' (#{win.window_index}) from {actual.as_tuple()} to {target.as_tuple()}..."
             )
             try:
-                _run_osascript(
-                    f'tell application "{safe_name}" to activate',
-                    label=f"activate:{app_name}",
-                )
-                time.sleep(0.15)
+                safe_name = win.app_name.replace('"', '\\"')
+                _run_osascript(f'tell application "{safe_name}" to activate', label=f"activate:{win.app_name}")
+                time.sleep(0.12)
                 drag_window_to_bounds(
                     actual,
-                    slot,
+                    target,
                     width,
                     height,
                     move_duration=min(0.2, config.mouse_move_duration),
                 )
                 dragged += 1
             except Exception as exc:
-                print(f"[window] warning (manual drag {app_name}): {exc}")
-        arranged += 1
+                print(f"[window] warning (manual drag {win.app_name}): {exc}")
 
-    suffix = f" ({reason})" if reason else ""
-    drag_note = f", {dragged} manually dragged" if dragged else ""
-    print(
-        f"[window] Arranged {arranged} visible app window(s) side-by-side above the Dock"
-        f"{drag_note}{suffix}."
-    )
-    return arranged
+        if not bounds_match(win.bounds, actual, tolerance=16):
+            changed += 1
+
+    # Keep newly opened secondary windows (e.g. Mail Compose, dialogs, popups) fully inside all 4 screen edges
+    for sec in secondary_windows:
+        if is_offscreen(
+            sec.bounds,
+            width,
+            height,
+            menu_bar_height=config.menu_bar_reserve_px,
+            dock_height=config.dock_reserve_px,
+            gap=config.window_gap_px,
+        ):
+            clamped = clamp_bounds_to_screen(
+                sec.bounds,
+                width,
+                height,
+                menu_bar_height=config.menu_bar_reserve_px,
+                dock_height=config.dock_reserve_px,
+                gap=config.window_gap_px,
+            )
+            _apply_osascript_bounds(sec.app_name, sec.window_index, clamped)
+            print(
+                f"[window] Repositioned secondary window '{sec.app_name}' "
+                f"({sec.title or f'#{sec.window_index}'}) inside screen bounds: {clamped.as_tuple()}"
+            )
+            changed += 1
+
+    if changed > 0:
+        suffix = f" ({reason})" if reason else ""
+        drag_note = f", {dragged} manually dragged" if dragged else ""
+        print(
+            f"[window] Updated {changed} window(s) with all 4 edges visible above the Dock"
+            f"{drag_note}{suffix}."
+        )
+    return changed

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import random
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Protocol, Type, TypeVar
@@ -67,7 +68,13 @@ Rules:
     3) action="click" on play / first album inside Music (x=null, y=null, needs_fresh_screen=true)
 - Keep every keyboard typing input as ONE single `type` subtask containing the full string to type (never split a sentence/name across multiple `type` steps).
 - Supported action types: move, click, double_click, right_click, drag, type, press, hotkey, scroll, wait, done, cannot_complete.
-- MANUAL WINDOW DRAG & RESIZE (`action="drag"`): Use `drag` with start `(x, y)` and destination `(end_x, end_y)` in normalized `0..1000` coords to grab a window's titlebar and move it, OR grab its bottom-right/side edge and resize it into this track's assigned screen zone so ALL parallel apps stay visible at once (above the Dock)!
+- MANUAL WINDOW DRAG & RESIZE (`action="drag"`): Use `drag` with start `(x, y)` and destination `(end_x, end_y)` in normalized `0..1000` coords to grab a window's titlebar and move it, OR grab its bottom-right/side edge and resize it into this track's assigned screen zone so ALL 4 edges of the window are visible above the Dock!
+- GOAL-ORIENTED FLEXIBILITY (DO NOT FOLLOW LITERAL UI LABELS BLINDLY):
+  - Focus on achieving the user's real end goal using what the screenshot actually shows.
+  - For example, if the user asks to "open Apple TV and play the first movie", and the Library -> Movies tab is empty ("Add to Your Library" with no movies), ADAPT by clicking Home, Store, or Apple TV+ / Search to find an actual playable movie instead of clicking empty space!
+  - Always click inside a text field (e.g., Mail Compose `To`, `Subject`, search bar) immediately before typing into it — do not assume a hotkey like `command+n` focused the right field.
+  - To dismiss an unwanted right-click / Dock context menu, prefer `press: "escape"` rather than repeatedly clicking random empty pixels.
+  - If a newly opened floating window (e.g., Mail Compose, dialog, popup) appears clipped or offscreen, drag its visible titlebar inside the screen bounds before clicking inside it.
 - Always emit a `click` step before a `type` step when the target input field is not already focused.
 - Use normalized coordinates in the 0..1000 range for x, y, end_x, and end_y:
   - x = 0 is the left edge, x = 1000 is the right edge.
@@ -82,8 +89,8 @@ Rules:
 - STRICT `cannot_complete` RULE: Return `cannot_complete` ONLY if the task genuinely cannot be executed due to:
   1) `failure_category="insufficient_info"` — the user's request is missing critical information (e.g. "send a message" without saying to whom or what text), OR
   2) `failure_category="ambiguous_screenshot"` — the screenshot is genuinely ambiguous even after exiting fullscreen/minimizing obstructing windows.
-  Do NOT give up because a button click missed, an app is loading, or another app is temporarily in front.
-- When replanning (either after a failure, after a screen transition, or when remaining_work is provided): DO NOT repeat subtasks already listed under completed steps (unless focus/state was lost and must be re-acquired). Carefully follow any coordinate/action suggestion from the previous validation failure (never repeat the exact same failing coordinates!). Output ALL remaining subtasks using the current screenshot to fill in exact x, y coordinates for anything visible now and needs_fresh_screen=true for anything not visible yet.
+  Do NOT give up because a button click missed, an app is loading, a section is empty (look elsewhere in the app!), or another app is temporarily in front.
+- STRICT NO-REPEAT RULE: NEVER go back to, re-open, or repeat apps/subtasks listed under `Completed & verified subtasks` (for example, if Photos already opened the third photo, move straight to Mail — NEVER click Photos again!). Carefully follow any coordinate/action suggestion from the previous validation failure (never repeat the exact same failing coordinates!). Output ONLY the remaining unfinished subtasks using the current screenshot to fill in exact x, y coordinates for anything visible now and needs_fresh_screen=true for anything not visible yet.
 """
 
 VALIDATOR_SYSTEM_PROMPT = """You are Aura's post-action visual verifier.
@@ -105,7 +112,7 @@ Rules:
 - For `press`, `hotkey`, and `scroll` actions: look for the expected UI change (submitted message, search results, shifted scroll content, dialog opened/closed).
 - For click, double_click, right_click, type, press, hotkey, and scroll actions: if BEFORE and AFTER are pixel-identical or show no visible change in the target app (ignoring terminal logs and bare hover tooltips), you MUST set success=false.
 - Never invent or hallucinate state changes that are not visible in the AFTER screenshot.
-- When success=false, give a short, concrete `suggestion` for replanning from this failed subtask (e.g. "Click slightly lower inside the message box before typing", "Use double_click instead of click", "Dock tooltip appeared but app did not open; click the center of the icon again or double-click", "Text did not appear; refocus the input field and type again").
+- When success=false, give a short, concrete `suggestion` for replanning from this failed subtask (e.g. "Click slightly lower inside the message box before typing", "Use double_click instead of click", "Press Escape to dismiss the context menu", "That section is empty; switch to Home/Store/Search", "Text did not appear; click directly inside the target input field first").
 """
 
 GOAL_CHECK_SYSTEM_PROMPT = """You are Aura's end-of-round overall goal auditor.
@@ -116,7 +123,8 @@ You are given:
 
 Your job is STRICT:
 - Set complete=true ONLY if EVERY SINGLE clause/action requested in the assigned goal has been completed.
-- If ANY part of the assigned goal has NOT been executed yet, set complete=false and list every unfinished part in `remaining_work`.
+- Accept goal-equivalent paths (for example, playing a movie found in Apple TV Home/Store satisfies "open Apple TV and play the first movie" when Library is empty).
+- If ANY part of the assigned goal has NOT been executed yet, set complete=false and list ONLY the unfinished parts in `remaining_work` (do NOT re-list steps that are already completed!).
 - Do NOT mark complete=true just because the last planned subtask succeeded.
 - Ignore Aura's own Terminal log window when inspecting the screenshot.
 """
@@ -224,6 +232,7 @@ class GeminiClient:
 
         self.config = config
         self._sleep_fn = sleep_fn
+        self._api_semaphore = threading.Semaphore(max(1, config.api_concurrency_limit))
         self._transcribe_client = genai.Client(
             api_key=config.transcribe_api_key,
             http_options={"api_version": "v1beta"},
@@ -232,10 +241,14 @@ class GeminiClient:
 
     def _call_with_retry(self, label: str, fn: Callable[[], R]) -> R:
         """Retry transient API failures (e.g. 503 UNAVAILABLE / 429) with exponential backoff."""
+        semaphore = getattr(self, "_api_semaphore", None)
         attempt = 0
         while True:
             attempt += 1
             try:
+                if semaphore is not None:
+                    with semaphore:
+                        return fn()
                 return fn()
             except Exception as exc:
                 if not is_transient_api_error(exc):
@@ -408,7 +421,10 @@ class GeminiClient:
                 [step.model_dump(mode="json", exclude_none=True) for step in completed_steps],
                 indent=2,
             )
-            prompt_parts.append(f"Completed & verified subtasks so far:\n{completed_json}")
+            prompt_parts.append(
+                "Completed & verified subtasks (DO NOT REPEAT OR RE-OPEN THESE APPS/ITEMS — "
+                f"move straight to the remaining work!):\n{completed_json}"
+            )
 
         if remaining_work:
             prompt_parts.append(

@@ -28,6 +28,7 @@ class AuraConfig:
     api_max_retries: int = 0
     api_retry_base_seconds: float = 2.0
     api_retry_max_wait_seconds: float = 30.0
+    api_concurrency_limit: int = 2
     # Window management (exit fullscreen, keep Dock visible, tile open app windows for parallel visibility)
     auto_tile_windows: bool = True
     menu_bar_reserve_px: int = 28
@@ -76,6 +77,8 @@ class AuraConfig:
         if api_max_retries < 0:
             raise ValueError("api_max_retries must be >= 0 (0 = retry indefinitely)")
 
+        api_concurrency_limit = max(1, int(os.getenv("API_CONCURRENCY_LIMIT", "2")))
+
         auto_tile_raw = os.getenv("AUTO_TILE_WINDOWS", "true").strip().lower()
         auto_tile_windows = auto_tile_raw not in ("0", "false", "no", "off")
 
@@ -96,6 +99,7 @@ class AuraConfig:
             api_max_retries=api_max_retries,
             api_retry_base_seconds=float(os.getenv("API_RETRY_BASE_SECONDS", "2.0")),
             api_retry_max_wait_seconds=float(os.getenv("API_RETRY_MAX_WAIT_SECONDS", "30.0")),
+            api_concurrency_limit=api_concurrency_limit,
             auto_tile_windows=auto_tile_windows,
             menu_bar_reserve_px=int(os.getenv("MENU_BAR_RESERVE_PX", "28")),
             dock_reserve_px=int(os.getenv("DOCK_RESERVE_PX", "84")),

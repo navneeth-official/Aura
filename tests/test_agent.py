@@ -522,4 +522,31 @@ def test_agent_regrounds_when_screen_state_changes_during_planning(tmp_path: Pat
     assert summary.completed_steps == [fresh_click]
 
 
+def test_should_tile_after_only_triggers_on_window_events():
+    from aura.agent import _should_tile_after
+
+    assert _should_tile_after(
+        ActionCommand(action=ActionType.CLICK, x=10, y=10, target_description="Mail app icon in the Dock", reasoning="open")
+    )
+    assert _should_tile_after(
+        ActionCommand(action=ActionType.HOTKEY, keys=["command", "n"], target_description="Mail", reasoning="new message")
+    )
+    assert _should_tile_after(
+        ActionCommand(action=ActionType.CLICK, x=10, y=10, target_description="Compose button", reasoning="compose mail")
+    )
+    assert _should_tile_after(
+        ActionCommand(action=ActionType.DOUBLE_CLICK, x=10, y=10, target_description="Third photo", reasoning="open photo")
+    )
+    assert not _should_tile_after(
+        ActionCommand(action=ActionType.CLICK, x=10, y=10, target_description="Dismiss context menu by clicking elsewhere", reasoning="dismiss")
+    )
+    assert not _should_tile_after(
+        ActionCommand(action=ActionType.CLICK, x=10, y=10, target_description="Movies tab in Apple TV sidebar", reasoning="switch tab")
+    )
+    assert not _should_tile_after(
+        ActionCommand(action=ActionType.CLICK, x=10, y=10, target_description="To field input", reasoning="focus")
+    )
+
+
+
 

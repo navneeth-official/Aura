@@ -104,6 +104,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
 
+    if config.max_retries > 0:
+        print(
+            f"[config] Note: MAX_RETRIES={config.max_retries} (set MAX_RETRIES=0 in .env "
+            "to keep retrying until every subtask completes)."
+        )
+
     if use_mock:
         brain = MockGeminiClient(fail_first_validation=args.mock_retry)
         screenshot_fn = lambda: make_placeholder_screenshot(label="MOCK")  # noqa: E731
