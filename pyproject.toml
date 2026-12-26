@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aura-skydive-mvp"
+version = "0.1.0"
+description = "Voice-to-screen desktop action MVP (Skydive clone baseline)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "google-genai>=1.0.0",
+    "pydantic>=2.7.0",
+    "python-dotenv>=1.0.0",
+    "Pillow>=10.0.0",
+    "mss>=9.0.0",
+    "pyautogui>=0.9.54",
+    "sounddevice>=0.4.6",
+    "numpy>=1.24.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+aura = "aura.main:main"
+
+[tool.setuptools.packages.find]
+include = ["aura*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
