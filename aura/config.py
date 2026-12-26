@@ -24,6 +24,17 @@ class AuraConfig:
     runs_dir: Path = Path("runs")
     dry_run: bool = False
     save_artifacts: bool = True
+    # Resilient API retry settings (api_max_retries=0 means retry indefinitely on 503/429/transient errors)
+    api_max_retries: int = 0
+    api_retry_base_seconds: float = 2.0
+    api_retry_max_wait_seconds: float = 30.0
+    # Continuous voice session / wake-word settings
+    wake_word: str = "aura"
+    quit_phrase: str = "quit aura"
+    wake_chunk_seconds: float = 3.0
+    silence_rms_threshold: float = 300.0
+    command_silence_seconds: float = 1.6
+    command_max_seconds: float = 20.0
 
     @classmethod
     def from_env(
@@ -56,6 +67,10 @@ class AuraConfig:
         if retries < 1:
             raise ValueError("max_retries must be >= 1")
 
+        api_max_retries = int(os.getenv("API_MAX_RETRIES", "0"))
+        if api_max_retries < 0:
+            raise ValueError("api_max_retries must be >= 0 (0 = retry indefinitely)")
+
         return cls(
             gemini_api_key=base_key,
             transcribe_api_key=transcribe_key,
@@ -70,4 +85,13 @@ class AuraConfig:
             runs_dir=runs_dir or Path(os.getenv("RUNS_DIR", "runs")),
             dry_run=dry_run,
             save_artifacts=save_artifacts,
+            api_max_retries=api_max_retries,
+            api_retry_base_seconds=float(os.getenv("API_RETRY_BASE_SECONDS", "2.0")),
+            api_retry_max_wait_seconds=float(os.getenv("API_RETRY_MAX_WAIT_SECONDS", "30.0")),
+            wake_word=os.getenv("WAKE_WORD", "aura").strip().lower(),
+            quit_phrase=os.getenv("QUIT_PHRASE", "quit aura").strip().lower(),
+            wake_chunk_seconds=float(os.getenv("WAKE_CHUNK_SECONDS", "3.0")),
+            silence_rms_threshold=float(os.getenv("SILENCE_RMS_THRESHOLD", "300.0")),
+            command_silence_seconds=float(os.getenv("COMMAND_SILENCE_SECONDS", "1.6")),
+            command_max_seconds=float(os.getenv("COMMAND_MAX_SECONDS", "20.0")),
         )

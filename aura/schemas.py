@@ -175,6 +175,58 @@ class AttemptRecord(BaseModel):
     validation_file: Optional[str] = None
 
 
+class TaskTrack(BaseModel):
+    """A sequential lane of subtasks that can run concurrently with other independent tracks."""
+
+    track_id: str = Field(
+        description="Short unique identifier such as 'track_1', 'track_2'."
+    )
+    name: str = Field(
+        description="Short human-readable label (e.g. 'Movie playback', 'Music app')."
+    )
+    goal: str = Field(
+        description="The exact portion of the user's request that this sequential track must complete."
+    )
+    depends_on: list[str] = Field(
+        default_factory=list,
+        description="Track IDs that must finish before this track starts. Leave empty if independent.",
+    )
+    reasoning: str = Field(
+        description="Why this group of subtasks belongs together sequentially and whether it is independent."
+    )
+
+
+class TaskDecomposition(BaseModel):
+    """Output of the context analyzer splitting a voice query into parallelizable tracks."""
+
+    overall_goal: str = Field(
+        description="Concise summary of the full user request."
+    )
+    tracks: list[TaskTrack] = Field(
+        description=(
+            "Ordered list of execution tracks. Use 1 track when all subtasks depend on each other; "
+            "use 2 or more independent tracks when separate apps/workflows can overlap concurrently."
+        )
+    )
+    notes: Optional[str] = Field(
+        default=None,
+        description="Optional brief note about dependencies or execution ordering.",
+    )
+
+
+class TrackSummary(BaseModel):
+    """Execution summary for a single track within a parallel run."""
+
+    track_id: str
+    name: str
+    goal: str
+    success: bool
+    completed_steps: list[ActionCommand] = Field(default_factory=list)
+    attempts: list[AttemptRecord] = Field(default_factory=list)
+    final_message: str
+    run_dir: Optional[str] = None
+
+
 class RunSummary(BaseModel):
     """Summary persisted for an end-to-end Aura voice command run."""
 
@@ -183,6 +235,8 @@ class RunSummary(BaseModel):
     completed_steps: list[ActionCommand] = Field(default_factory=list)
     plan_files: list[str] = Field(default_factory=list)
     attempts: list[AttemptRecord] = Field(default_factory=list)
+    tracks: list[TrackSummary] = Field(default_factory=list)
+    decomposition_file: Optional[str] = None
     final_message: str
     run_dir: Optional[str] = None
 

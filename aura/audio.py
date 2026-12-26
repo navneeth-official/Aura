@@ -115,3 +115,108 @@ def record_audio(
         frames.append(audio_queue.get_nowait())
 
     return _frames_to_wav_bytes(frames, sample_rate=sample_rate, channels=channels), "audio/wav"
+
+
+def compute_rms(samples) -> float:
+    """Compute root-mean-square amplitude for an int16 numpy array."""
+    import numpy as np
+
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(arr * arr)))
+
+
+def record_chunk(
+    duration_seconds: float,
+    *,
+    sample_rate: int = 16000,
+    channels: int = 1,
+) -> tuple[bytes, str, float]:
+    """Record a short audio chunk and return (wav_bytes, mime_type, rms_level)."""
+    try:
+        import sounddevice as sd
+    except ImportError as exc:
+        raise RuntimeError(
+            "sounddevice is required for microphone recording. "
+            "Install dependencies or pass --audio <file> instead."
+        ) from exc
+
+    total_frames = max(1, int(sample_rate * duration_seconds))
+    recording = sd.rec(
+        total_frames,
+        samplerate=sample_rate,
+        channels=channels,
+        dtype="int16",
+    )
+    sd.wait()
+    rms = compute_rms(recording)
+    wav_bytes = _frames_to_wav_bytes([recording], sample_rate=sample_rate, channels=channels)
+    return wav_bytes, "audio/wav", rms
+
+
+def record_until_silence(
+    *,
+    sample_rate: int = 16000,
+    channels: int = 1,
+    silence_rms_threshold: float = 300.0,
+    silence_duration: float = 1.6,
+    max_duration: float = 20.0,
+    start_timeout: float = 8.0,
+    block_seconds: float = 0.2,
+) -> tuple[bytes, str] | None:
+    """Record hands-free from microphone until speech stops, or return None if only silence."""
+    try:
+        import sounddevice as sd
+    except ImportError as exc:
+        raise RuntimeError(
+            "sounddevice is required for microphone recording. "
+            "Install dependencies or pass --audio <file> instead."
+        ) from exc
+
+    block_size = max(1, int(sample_rate * block_seconds))
+    frames: list = []
+    heard_speech = False
+    elapsed = 0.0
+    trailing_silence = 0.0
+    audio_queue: queue.Queue = queue.Queue()
+
+    def _callback(indata, frame_count, time_info, status):  # noqa: ARG001
+        if status:
+            print(f"[audio] warning: {status}")
+        audio_queue.put(indata.copy())
+
+    with sd.InputStream(
+        samplerate=sample_rate,
+        channels=channels,
+        dtype="int16",
+        blocksize=block_size,
+        callback=_callback,
+    ):
+        while elapsed < max_duration:
+            try:
+                chunk = audio_queue.get(timeout=block_seconds + 0.5)
+            except queue.Empty:
+                elapsed += block_seconds
+                continue
+
+            chunk_seconds = len(chunk) / float(sample_rate)
+            elapsed += chunk_seconds
+            rms = compute_rms(chunk)
+
+            if rms >= silence_rms_threshold:
+                heard_speech = True
+                trailing_silence = 0.0
+                frames.append(chunk)
+            elif heard_speech:
+                trailing_silence += chunk_seconds
+                frames.append(chunk)
+                if trailing_silence >= silence_duration:
+                    break
+            elif elapsed >= start_timeout:
+                return None
+
+    if not heard_speech or not frames:
+        return None
+    return _frames_to_wav_bytes(frames, sample_rate=sample_rate, channels=channels), "audio/wav"
+

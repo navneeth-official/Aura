@@ -1,40 +1,47 @@
-# Aura — Skydive Clone MVP
+# Aura — Skydive Clone
 
-Multi-subtask voice-to-desktop action loop powered by **Google AI Studio (Gemini free tier)**.
+Parallel, always-on voice-to-desktop agent powered by **Google AI Studio (Gemini free tier)**.
 
 ## Workflow
 
 1. **Voice → Text (`i`)**: Records a spoken command from your microphone (or reads an audio file) and transcribes it using `gemini-transcribe-1` (`mode="smart"`), or any multimodal Gemini model configured in `.env`.
-2. **Screenshot → Multi-Step Action Plan JSON (`ii`)**: Captures the current screen and sends it with the transcribed command to `gemini-3.5-flash-lite` (configurable) to produce an ordered [`ActionPlan`](aura/schemas.py) JSON containing **every subtask** needed to complete the request (with no artificial step count limit), each with its own action type, coordinates (`0..1000` normalized), and parameters (`text`, `key`, `keys`, `scroll_amount`, etc.).
-3. **Execute Each Subtask (`iii`)**: Converts normalized coordinates to your screen's logical pixel dimensions (`pyautogui.size()`) and executes each subtask in order (`move`, `click`, `double_click`, `right_click`, `type`, `press`, `hotkey`, `scroll`, `wait`).
-4. **Verify Each Subtask & Replan From Failure (`iv`)**: After every individual subtask, waits briefly for the UI to settle, captures an updated screenshot, and asks Gemini to compare **before vs. after** (ignoring Aura's own terminal logs). If subtask `k` fails validation, execution stops immediately and Aura replans the **remaining** sequence starting from where it failed (preserving already-completed subtasks), up to `MAX_RETRIES` planning rounds.
+2. **Context Analyzer & Parallel Tracks**: Analyzes the query and current screenshot into sequential execution `tracks`. Independent workflows (e.g., *open movie in Finder/Elmedia* vs. *open Music app and play an album*) launch **concurrently** so Gemini planning, waiting, and visual verification overlap in parallel. Dependent tracks honor `depends_on`.
+3. **Screenshot → Multi-Step Action Plan JSON (`ii`)**: Each track produces an ordered [`ActionPlan`](aura/schemas.py) JSON with **no limit on subtask count**, normalized `0..1000` coordinates, and `needs_fresh_screen=true` for targets not visible yet.
+4. **Execute & Serialize OS Input (`iii`)**: Executes each subtask in order (`move`, `click`, `double_click`, `right_click`, `type`, `press`, `hotkey`, `scroll`, `wait`). Physical mouse/keyboard input is coordinated through a shared `input_lock`, keeping every keyboard `type` string atomic — and holding focus across `click` + `type` pairs so parallel tracks never steal focus mid-typing.
+5. **Verify Each Subtask, Replan, Audit Goal & Retry (`iv`)**:
+   - Compares **before vs. after** screenshots per subtask (ignoring Aura's own Terminal logs and bare dock hover tooltips).
+   - If a subtask fails, stops that track and replans from the failed step.
+   - Audits overall goal completion (`check_goal_complete`) before marking a track done.
+   - Transient API errors (`503 UNAVAILABLE`, `429 RESOURCE_EXHAUSTED`, `504`, network drops) automatically retry with exponential backoff (`API_MAX_RETRIES=0` retries indefinitely until recovery) instead of crashing the run.
+6. **Always-On Wake Word**: In default mic mode (`python -m aura`), Aura stays running after each command finishes:
+   - Say **"Aura"** to wake it up for the next query (or **"Aura, open Chrome..."** in one sentence).
+   - Say **"Quit Aura"** explicitly to stop it cleanly (`Ctrl+C` also aborts).
 
-Every run saves transparent artifacts under `runs/<timestamp>/`:
+Artifacts are saved under `runs/<timestamp>/`:
 - `transcript.txt`
-- `round_<r>_plan.json`
-- `round_<r>_step_<s>_before.png`
-- `round_<r>_step_<s>_action.json`
-- `round_<r>_step_<s>_after.png`
-- `round_<r>_step_<s>_validation.json`
-- `round_<r>_goal_check.json`
-- `run_summary.json`
+- `decomposition.json`
+- `tracks/<track_id>/` (when running multiple tracks in parallel) with `round_<r>_plan.json`, `round_<r>_step_<s>_{before.png,action.json,after.png,validation.json}`, `round_<r>_goal_check.json`, and `run_summary.json`
 
 ## Project Layout
 
 ```text
 aura/
-├── config.py          # Environment & .env configuration
-├── schemas.py         # Pydantic JSON schemas (ActionCommand, ActionPlan, FailureContext) + pixel mapping
-├── audio.py           # Mic recording (Enter-to-stop / fixed duration) & file loader
-├── screen.py          # Screenshot capture (mss with Pillow fallback)
-├── gemini_client.py   # Google GenAI SDK wrapper (STT, multi-step planning, per-step validation) + Mock client
-├── executor.py        # Local mouse/keyboard runner (pyautogui) with failsafe & --dry-run
-├── agent.py           # Multi-subtask sequential execution, per-step validation & replan loop
-└── main.py            # CLI entry point (`python -m aura`)
+├── config.py             # Env & .env configuration (models, retries, wake word, VAD)
+├── schemas.py            # ActionCommand, ActionPlan, TaskDecomposition, TrackSummary, RunSummary
+├── audio.py              # Mic recording (Enter-to-stop, chunk capture, silence VAD) & file loader
+├── screen.py             # Screenshot capture (mss with Pillow fallback)
+├── gemini_client.py      # Resilient Google GenAI SDK wrapper (retry, STT, analyzer, planner, validator)
+├── executor.py           # Local mouse/keyboard runner (pyautogui) with failsafe & --dry-run
+├── agent.py              # Per-track sequential loop with atomic input_lock & goal audit
+├── parallel_executor.py  # Context decomposition & parallel DAG track scheduler
+├── session.py            # Persistent 'Aura' wake-word / 'Quit Aura' voice session
+└── main.py               # CLI entry point (`python -m aura`)
 tests/
 ├── test_schemas.py
 ├── test_executor.py
-└── test_agent.py
+├── test_agent.py
+├── test_retry_and_parallel.py
+└── test_session.py
 ```
 
 ## Setup
@@ -54,51 +61,28 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Edit `.env` and set `GEMINI_API_KEY` from Google AI Studio. You can optionally set separate free-tier keys (`GEMINI_TRANSCRIBE_API_KEY` and `GEMINI_VISION_API_KEY`) or override model IDs:
-
-- `TRANSCRIBE_MODEL=gemini-transcribe-1` (or e.g. `gemini-3.5-flash-lite` for multimodal fallback)
-- `VISION_MODEL=gemini-3.5-flash-lite` (fast free-tier default; can override to `gemini-3.8-flash` if desired)
-- `VALIDATION_MODEL=` (optional; defaults to `VISION_MODEL`)
+Edit `.env` and set `GEMINI_API_KEY`. Key optional settings:
+- `TRANSCRIBE_MODEL=gemini-transcribe-1`
+- `VISION_MODEL=gemini-3.5-flash-lite`
+- `API_MAX_RETRIES=0` (`0` = keep retrying `503`/`429`/transient errors until success)
+- `WAKE_WORD=aura` / `QUIT_PHRASE=quit aura`
+- `SILENCE_RMS_THRESHOLD=300.0` (raise slightly in noisy rooms so silence isn't sent for transcription)
 
 ## Usage
 
-### Test the full multi-step loop offline (no API key or mouse movement)
-
 ```bash
+# Default always-on voice mode (wakes on "Aura", exits only on "Quit Aura")
+python -m aura
+
+# Single-shot modes
+python -m aura --once
+python -m aura --text "Open the movie and click Music app to play the first album" --dry-run
+python -m aura --audio path/to/command.wav
 python -m aura --mock-retry
 ```
 
-### Test planning + validation on your real screen without moving the mouse
-
-```bash
-python -m aura --text "Click the chat box and type Navneet Krishnan" --dry-run
-```
-
-### Run with a pre-recorded voice command
-
-```bash
-python -m aura --audio path/to/command.wav
-```
-
-### Run with live microphone recording
-
-```bash
-# Press Enter to start recording, Enter again to stop
-python -m aura
-
-# Or record for a fixed duration
-python -m aura --seconds 4
-```
-
 ### Safety failsafe
-
-`pyautogui.FAILSAFE` is enabled: move your mouse sharply into the **top-left corner** of the screen to abort execution immediately. Use `--dry-run` whenever testing a new command or prompt change.
-
-## OS Permissions & Notes
-
-- **macOS**: Grant **Screen Recording**, **Accessibility** (for mouse/keyboard control), and **Microphone** (for voice recording) to your Terminal/IDE. Normalized `0..1000` coordinates automatically handle Retina scaling.
-- **Windows**: Normalized `0..1000` coordinates map cleanly against `pyautogui.size()` across DPI scales.
-- **Linux**: X11 sessions work directly (`sudo apt-get install python3-tk scrot portaudio19-dev` may be needed for `pyautogui`/`sounddevice`). Wayland restricts synthetic input and global screen capture depending on compositor.
+`pyautogui.FAILSAFE` is enabled: move your mouse sharply into the **top-left corner** of the screen to abort execution immediately.
 
 ## Development / Tests
 

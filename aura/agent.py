@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +22,7 @@ from aura.screen import Screenshot, capture_screenshot
 
 
 class AuraAgent:
-    """Orchestrates voice transcription, multi-subtask planning, per-step validation, and replanning."""
+    """Orchestrates planning, per-step execution & visual validation, and replanning for one track."""
 
     def __init__(
         self,
@@ -30,6 +31,9 @@ class AuraAgent:
         executor: ActionExecutor | None = None,
         screenshot_fn: Callable[[], Screenshot] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        input_lock: threading.Lock | None = None,
+        log_prefix: str = "",
+        run_dir_override: Path | None = None,
     ) -> None:
         self.config = config
         self.brain = brain
@@ -39,10 +43,26 @@ class AuraAgent:
         )
         self.screenshot_fn = screenshot_fn or capture_screenshot
         self.sleep_fn = sleep_fn
+        self.input_lock = input_lock
+        self.log_prefix = log_prefix
+        self.run_dir_override = run_dir_override
+
+    def _log(self, msg: str) -> None:
+        if not self.log_prefix:
+            print(msg)
+            return
+        for line in msg.splitlines():
+            if line:
+                print(f"{self.log_prefix} {line}")
+            else:
+                print("")
 
     def _create_run_dir(self) -> Path | None:
         if not self.config.save_artifacts:
             return None
+        if self.run_dir_override is not None:
+            self.run_dir_override.mkdir(parents=True, exist_ok=True)
+            return self.run_dir_override
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
         run_dir = self.config.runs_dir / timestamp
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -62,11 +82,22 @@ class AuraAgent:
             return None
         return str(shot.save(run_dir / filename))
 
+    def _acquire_input(self) -> None:
+        if self.input_lock is not None:
+            self.input_lock.acquire()
+
+    def _release_input(self) -> None:
+        if self.input_lock is not None and self.input_lock.locked():
+            try:
+                self.input_lock.release()
+            except RuntimeError:
+                pass
+
     def run_from_audio(self, audio_bytes: bytes, mime_type: str = "audio/wav") -> RunSummary:
         """Step (i): transcribe audio command, then execute the multi-subtask screenshot loop."""
-        print("[i] Transcribing voice command...")
+        self._log("[i] Transcribing voice command...")
         transcript = self.brain.transcribe_audio(audio_bytes, mime_type=mime_type)
-        print(f"[i] Transcript: {transcript}")
+        self._log(f"[i] Transcript: {transcript}")
         return self.run(transcript)
 
     def run(self, command: str) -> RunSummary:
@@ -94,14 +125,14 @@ class AuraAgent:
 
         while round_num < max_rounds:
             round_num += 1
-            print(
+            self._log(
                 f"\n=== Planning Round {round_num} "
                 f"(failures: {failure_rounds}/{self.config.max_retries}) ==="
             )
 
             # Step (ii): Capture current screen (or reuse latest after-screenshot) and plan remaining subtasks
             planning_shot = last_after_shot if last_after_shot is not None else self.screenshot_fn()
-            print("[ii] Sending screenshot + command to vision model for multi-step plan...")
+            self._log("[ii] Sending screenshot + goal to vision model for multi-step plan...")
             plan = self.brain.plan_actions(
                 planning_shot,
                 command,
@@ -120,12 +151,12 @@ class AuraAgent:
                 plan_files.append(plan_path)
 
             total_steps = len(plan.steps)
-            print(f"[ii] Planned {total_steps} subtask(s) for goal: {plan.overall_goal}")
+            self._log(f"[ii] Planned {total_steps} subtask(s) for goal: {plan.overall_goal}")
             for idx, step in enumerate(plan.steps, start=1):
                 detail = f" text={step.text!r}" if step.text else ""
                 coords = f" ({step.x}, {step.y})" if step.x is not None and step.y is not None else ""
                 fresh_tag = " [needs fresh screen]" if step.needs_fresh_screen else ""
-                print(
+                self._log(
                     f"     {idx}. {step.action.value}{coords}{detail}{fresh_tag} "
                     f"-> {step.target_description}"
                 )
@@ -139,6 +170,7 @@ class AuraAgent:
             needs_reground = False
             aborted = False
             last_after_shot = planning_shot
+            holding_focus_lock = False
 
             pointer_actions = (
                 ActionType.MOVE,
@@ -147,148 +179,176 @@ class AuraAgent:
                 ActionType.RIGHT_CLICK,
             )
 
-            for step_idx, step in enumerate(plan.steps, start=1):
-                # Re-ground on a fresh screenshot before executing a step whose target wasn't visible yet
-                ungrounded_pointer = step.action in pointer_actions and (step.x is None or step.y is None)
-                if step_idx > 1 and (step.needs_fresh_screen or ungrounded_pointer):
-                    print(
-                        f"\n[ii] Subtask {step_idx}/{total_steps} ({step.target_description}) "
-                        "needs the updated screen; re-grounding remaining subtasks..."
-                    )
-                    failure_context = None
-                    needs_reground = True
-                    break
-
-                global_attempt += 1
-                prefix = f"round_{round_num}_step_{step_idx}"
-                print(f"\n--- Round {round_num} | Subtask {step_idx}/{total_steps}: {step.action.value} ---")
-
-                # Capture fresh before-screenshot (reuse latest after-screenshot so step 1 matches planning)
-                before = last_after_shot if last_after_shot is not None else self.screenshot_fn()
-                before_path = self._save_image(run_dir, f"{prefix}_before.png", before)
-                action_path = self._save_text(
-                    run_dir,
-                    f"{prefix}_action.json",
-                    step.model_dump_json(indent=2, exclude_none=True) + "\n",
-                )
-
-                # Early-exit terminal actions
-                if step.action == ActionType.DONE:
-                    execution = self.executor.execute(step)
-                    attempts.append(
-                        AttemptRecord(
-                            attempt=global_attempt,
-                            round_number=round_num,
-                            step_number=step_idx,
-                            total_steps_in_round=total_steps,
-                            action=step,
-                            execution=execution,
-                            before_image=before_path,
-                            action_file=action_path,
+            try:
+                for step_idx, step in enumerate(plan.steps, start=1):
+                    # Re-ground on a fresh screenshot before executing a step whose target wasn't visible yet
+                    ungrounded_pointer = step.action in pointer_actions and (step.x is None or step.y is None)
+                    if step_idx > 1 and (step.needs_fresh_screen or ungrounded_pointer):
+                        if holding_focus_lock:
+                            self._release_input()
+                            holding_focus_lock = False
+                        self._log(
+                            f"\n[ii] Subtask {step_idx}/{total_steps} ({step.target_description}) "
+                            "needs the updated screen; re-grounding remaining subtasks..."
                         )
-                    )
-                    completed_steps.append(step)
-                    success = True
-                    final_message = f"Task complete (round {round_num}, step {step_idx}): {step.reasoning}"
-                    aborted = True
-                    break
+                        failure_context = None
+                        needs_reground = True
+                        break
 
-                if step.action == ActionType.CANNOT_COMPLETE:
-                    execution = self.executor.execute(step)
-                    attempts.append(
-                        AttemptRecord(
-                            attempt=global_attempt,
-                            round_number=round_num,
-                            step_number=step_idx,
-                            total_steps_in_round=total_steps,
-                            action=step,
-                            execution=execution,
-                            before_image=before_path,
-                            action_file=action_path,
+                    global_attempt += 1
+                    prefix = f"round_{round_num}_step_{step_idx}"
+                    self._log(f"\n--- Round {round_num} | Subtask {step_idx}/{total_steps}: {step.action.value} ---")
+
+                    # Early-exit terminal actions
+                    if step.action in (ActionType.DONE, ActionType.CANNOT_COMPLETE):
+                        if holding_focus_lock:
+                            self._release_input()
+                            holding_focus_lock = False
+                        before = last_after_shot if last_after_shot is not None else self.screenshot_fn()
+                        before_path = self._save_image(run_dir, f"{prefix}_before.png", before)
+                        action_path = self._save_text(
+                            run_dir,
+                            f"{prefix}_action.json",
+                            step.model_dump_json(indent=2, exclude_none=True) + "\n",
                         )
-                    )
-                    success = False
-                    final_message = f"Cannot complete from current screen: {step.reasoning}"
-                    aborted = True
-                    break
-
-                # Step (iii): Execute this subtask
-                print(f"[iii] Executing subtask {step_idx}/{total_steps}...")
-                execution = self.executor.execute(step)
-                print(f"[iii] {execution.message}")
-
-                if not self.config.dry_run and self.config.action_settle_seconds > 0:
-                    self.sleep_fn(self.config.action_settle_seconds)
-
-                # Step (iv): Capture updated screenshot & verify THIS subtask
-                after = self.screenshot_fn()
-                after_path = self._save_image(run_dir, f"{prefix}_after.png", after)
-
-                print(f"[iv] Validating subtask {step_idx}/{total_steps} against updated screenshot...")
-                validation = self.brain.validate_action(
-                    before,
-                    after,
-                    command,
-                    step,
-                    step_number=step_idx,
-                    total_steps=total_steps,
-                )
-                validation_path = self._save_text(
-                    run_dir,
-                    f"{prefix}_validation.json",
-                    validation.model_dump_json(indent=2) + "\n",
-                )
-                print(f"[iv] Subtask {step_idx} validation success={validation.success}: {validation.reason}")
-
-                attempts.append(
-                    AttemptRecord(
-                        attempt=global_attempt,
-                        round_number=round_num,
-                        step_number=step_idx,
-                        total_steps_in_round=total_steps,
-                        action=step,
-                        execution=execution,
-                        validation=validation,
-                        before_image=before_path,
-                        after_image=after_path,
-                        action_file=action_path,
-                        validation_file=validation_path,
-                    )
-                )
-
-                if not validation.success:
-                    failure_rounds += 1
-                    if validation.suggestion:
-                        print(f"[iv] Replan suggestion: {validation.suggestion}")
-                    failure_context = FailureContext(
-                        failed_step=step,
-                        validation=validation,
-                        remaining_steps=plan.steps[step_idx:],
-                    )
-                    final_message = (
-                        f"Failed at round {round_num}, subtask {step_idx}/{total_steps} "
-                        f"({step.action.value}). Last reason: {validation.reason}"
-                    )
-                    last_after_shot = after
-                    round_failed = True
-                    if failure_rounds >= self.config.max_retries:
-                        print(f"[iv] Reached max failure limit ({self.config.max_retries}); stopping.")
+                        execution = self.executor.execute(step)
+                        attempts.append(
+                            AttemptRecord(
+                                attempt=global_attempt,
+                                round_number=round_num,
+                                step_number=step_idx,
+                                total_steps_in_round=total_steps,
+                                action=step,
+                                execution=execution,
+                                before_image=before_path,
+                                action_file=action_path,
+                            )
+                        )
+                        if step.action == ActionType.DONE:
+                            completed_steps.append(step)
+                            success = True
+                            final_message = f"Task complete (round {round_num}, step {step_idx}): {step.reasoning}"
+                        else:
+                            success = False
+                            final_message = f"Cannot complete from current screen: {step.reasoning}"
                         aborted = True
-                    else:
-                        print(
-                            f"[iv] Stopping round {round_num} at subtask {step_idx}; "
-                            "will replan from where it failed."
-                        )
-                    break
+                        break
 
-                completed_steps.append(step)
-                last_after_shot = after
+                    # If this step is a click directly followed by an atomic TYPE subtask, hold input_lock
+                    # across both so no parallel track can steal focus before the full text finishes typing.
+                    next_is_type = (
+                        step_idx < total_steps
+                        and plan.steps[step_idx].action == ActionType.TYPE
+                        and step.action in (ActionType.CLICK, ActionType.DOUBLE_CLICK)
+                    )
+
+                    if not holding_focus_lock:
+                        self._acquire_input()
+                        holding_focus_lock = True
+
+                    try:
+                        # Capture fresh before-screenshot right when we own desktop input
+                        if self.input_lock is not None:
+                            before = self.screenshot_fn()
+                        else:
+                            before = last_after_shot if last_after_shot is not None else self.screenshot_fn()
+
+                        before_path = self._save_image(run_dir, f"{prefix}_before.png", before)
+                        action_path = self._save_text(
+                            run_dir,
+                            f"{prefix}_action.json",
+                            step.model_dump_json(indent=2, exclude_none=True) + "\n",
+                        )
+
+                        # Step (iii): Execute this atomic subtask (full TYPE string runs in one go)
+                        self._log(f"[iii] Executing subtask {step_idx}/{total_steps}...")
+                        execution = self.executor.execute(step)
+                        self._log(f"[iii] {execution.message}")
+
+                        if not self.config.dry_run and self.config.action_settle_seconds > 0:
+                            self.sleep_fn(self.config.action_settle_seconds)
+
+                        # Step (iv): Capture updated screenshot while still owning input lock
+                        after = self.screenshot_fn()
+                        after_path = self._save_image(run_dir, f"{prefix}_after.png", after)
+                    finally:
+                        # Release input lock before slow visual validation UNLESS next step is TYPE
+                        if not next_is_type and holding_focus_lock:
+                            self._release_input()
+                            holding_focus_lock = False
+
+                    self._log(f"[iv] Validating subtask {step_idx}/{total_steps} against updated screenshot...")
+                    validation = self.brain.validate_action(
+                        before,
+                        after,
+                        command,
+                        step,
+                        step_number=step_idx,
+                        total_steps=total_steps,
+                    )
+                    validation_path = self._save_text(
+                        run_dir,
+                        f"{prefix}_validation.json",
+                        validation.model_dump_json(indent=2) + "\n",
+                    )
+                    self._log(f"[iv] Subtask {step_idx} validation success={validation.success}: {validation.reason}")
+
+                    attempts.append(
+                        AttemptRecord(
+                            attempt=global_attempt,
+                            round_number=round_num,
+                            step_number=step_idx,
+                            total_steps_in_round=total_steps,
+                            action=step,
+                            execution=execution,
+                            validation=validation,
+                            before_image=before_path,
+                            after_image=after_path,
+                            action_file=action_path,
+                            validation_file=validation_path,
+                        )
+                    )
+
+                    if not validation.success:
+                        if holding_focus_lock:
+                            self._release_input()
+                            holding_focus_lock = False
+                        failure_rounds += 1
+                        if validation.suggestion:
+                            self._log(f"[iv] Replan suggestion: {validation.suggestion}")
+                        failure_context = FailureContext(
+                            failed_step=step,
+                            validation=validation,
+                            remaining_steps=plan.steps[step_idx:],
+                        )
+                        final_message = (
+                            f"Failed at round {round_num}, subtask {step_idx}/{total_steps} "
+                            f"({step.action.value}). Last reason: {validation.reason}"
+                        )
+                        last_after_shot = after
+                        round_failed = True
+                        if failure_rounds >= self.config.max_retries:
+                            self._log(f"[iv] Reached max failure limit ({self.config.max_retries}); stopping.")
+                            aborted = True
+                        else:
+                            self._log(
+                                f"[iv] Stopping round {round_num} at subtask {step_idx}; "
+                                "will replan from where it failed."
+                            )
+                        break
+
+                    completed_steps.append(step)
+                    last_after_shot = after
+            finally:
+                if holding_focus_lock:
+                    self._release_input()
+                    holding_focus_lock = False
 
             if aborted:
                 break
 
             if not round_failed and not needs_reground:
-                print("\n[iv] Auditing overall goal completion against full user command...")
+                self._log("\n[iv] Auditing overall goal completion against full assigned goal...")
                 goal_check = self.brain.check_goal_complete(
                     last_after_shot,
                     command,
@@ -299,7 +359,7 @@ class AuraAgent:
                     f"round_{round_num}_goal_check.json",
                     goal_check.model_dump_json(indent=2) + "\n",
                 )
-                print(f"[iv] Overall goal complete={goal_check.complete}: {goal_check.reason}")
+                self._log(f"[iv] Overall goal complete={goal_check.complete}: {goal_check.reason}")
 
                 if goal_check.complete:
                     success = True
@@ -310,8 +370,8 @@ class AuraAgent:
 
                 remaining_work = goal_check.remaining_work or goal_check.reason
                 failure_context = None
-                print(f"[ii] Remaining work detected: {remaining_work}")
-                print("[ii] Continuing to next planning round...")
+                self._log(f"[ii] Remaining work detected: {remaining_work}")
+                self._log("[ii] Continuing to next planning round...")
                 final_message = (
                     f"Stopped after max planning rounds ({max_rounds}). Remaining work: {remaining_work}"
                 )

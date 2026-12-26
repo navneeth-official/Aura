@@ -1,11 +1,13 @@
-"""Google AI Studio (Gemini API) wrapper for transcription, multi-step planning, and validation."""
+"""Google AI Studio (Gemini API) wrapper with resilient retries, context analysis, planning, and validation."""
 
 from __future__ import annotations
 
 import json
+import random
 import tempfile
+import time
 from pathlib import Path
-from typing import Protocol, Type, TypeVar
+from typing import Callable, Protocol, Type, TypeVar
 
 from pydantic import BaseModel
 
@@ -16,22 +18,39 @@ from aura.schemas import (
     ActionType,
     FailureContext,
     GoalCheckResult,
+    TaskDecomposition,
+    TaskTrack,
     ValidationResult,
 )
 from aura.screen import Screenshot
 
 T = TypeVar("T", bound=BaseModel)
+R = TypeVar("R")
+
+CONTEXT_ANALYZER_SYSTEM_PROMPT = """You are Aura's context analyzer and task decomposer.
+You are given:
+1. A screenshot of the user's current screen.
+2. A transcribed voice command from the user.
+
+Your job is to group the user's request into one or more sequential execution `tracks`:
+- Subtasks that depend on each other or operate inside the same workflow/app MUST stay in the SAME track (executed sequentially).
+- Separate workflows/apps that are independent (for example: opening a movie from Finder/Downloads vs. opening the Music app from the Dock and playing an album) SHOULD be split into separate tracks with empty `depends_on` so Aura can overlap their planning, waiting, and visual verification concurrently!
+- If Track B depends on the output/result of Track A (for example: copying a link in Chrome and pasting it into Telegram), set `depends_on: ["track_1"]`.
+- Never split a keyboard typing action (e.g. "type Navneet Krishnan") away from its focus click or split a single text string into multiple tracks.
+- For simple single-app or strictly sequential commands (e.g. "Click the Telegram chat box and type Navneet Krishnan"), return exactly ONE track.
+- Preserve every single requirement from the user's original command across the tracks' `goal` fields — do not drop any clause.
+"""
 
 PLANNER_SYSTEM_PROMPT = """You are Aura, a precise desktop automation planner.
 You are given:
 1. A screenshot of the user's current screen.
-2. A voice command transcribed to text (which may contain ONE or MANY subtasks).
+2. A voice command / track goal transcribed to text (which may contain ONE or MANY subtasks).
 3. Optional history of already completed subtasks and failure details if replanning after a failed step.
 
-Your job is to decompose the user's request (or the remaining unfinished part of it) into an ordered JSON `ActionPlan` containing a `steps` list of atomic UI subtasks.
+Your job is to decompose the assigned goal (or the remaining unfinished part of it) into an ordered JSON `ActionPlan` containing a `steps` list of atomic UI subtasks.
 
 Rules:
-- There is NO maximum number of subtasks. Include EVERY action required to finish the entire user request in order.
+- There is NO maximum number of subtasks. Include EVERY action required to finish the assigned goal in order.
 - Never collapse a multi-step action into only the first step. For example:
   - "Write Navneet Krishnan in the chat section, not search bar" MUST be planned as:
     1) action="click" on the chat message input box (normalized x, y)
@@ -44,6 +63,7 @@ Rules:
     1) action="double_click" on video X (normalized x, y, needs_fresh_screen=false)
     2) action="click" on the Music app icon in the Dock (x, y if visible now, or null with needs_fresh_screen=true if covered/obscured)
     3) action="click" on play / first album inside Music (x=null, y=null, needs_fresh_screen=true)
+- Keep every keyboard typing input as ONE single `type` subtask containing the full string to type (never split a sentence/name across multiple `type` steps).
 - Supported action types: move, click, double_click, right_click, type, press, hotkey, scroll, wait, done, cannot_complete.
 - Always emit a `click` step before a `type` step when the target input field is not already focused.
 - Use normalized coordinates in the 0..1000 range for x and y:
@@ -51,14 +71,14 @@ Rules:
   - y = 0 is the top edge, y = 1000 is the bottom edge.
 - Target the visual center of the UI element on the current screen. For non-pointer actions (type, press, hotkey, wait) OR pointer actions with needs_fresh_screen=true, leave x and y as null.
 - When the user mentions an exclusion (e.g. "in the chat section, not search bar"), carefully pick the correct target and double-check you are NOT targeting the excluded element.
-- If the screenshot ALREADY satisfies the entire user request, return a single step with action="done".
+- If the screenshot ALREADY satisfies the entire assigned goal, return a single step with action="done".
 - If the request cannot be completed even after performing visible actions on this screen, return a single step with action="cannot_complete" and explain why in reasoning.
 - When replanning (either after a failure, after a screen transition, or when remaining_work is provided): DO NOT repeat subtasks already listed under completed steps (unless focus/state was lost and must be re-acquired). Output ALL remaining subtasks using the current screenshot to fill in exact x, y coordinates for anything visible now and needs_fresh_screen=true for anything not visible yet.
 """
 
 VALIDATOR_SYSTEM_PROMPT = """You are Aura's post-action visual verifier.
 You are given:
-1. The user's overall command (for context only).
+1. The assigned goal / user command (for context only).
 2. The SINGLE current subtask JSON that was just executed (and its step number).
 3. A pixel-diff check note comparing BEFORE and AFTER screenshots.
 4. The BEFORE screenshot (prior to THIS subtask).
@@ -68,7 +88,7 @@ Decide whether THIS SPECIFIC SUBTASK succeeded by comparing the BEFORE and AFTER
 
 Rules:
 - Judge ONLY the current subtask (do not mark a click step false just because a later type step hasn't run yet, and do not mark a type step true just because the field was clicked/focused).
-- CRITICAL: IGNORE any changes in a Terminal, console, or command-prompt window displaying Aura's own logs (lines containing [i], [ii], [iii], [iv], "Executed ...", "Planned action ..."). Those logs are NOT evidence that the target app responded!
+- CRITICAL: IGNORE any changes in a Terminal, console, or command-prompt window displaying Aura's own logs (lines containing [i], [ii], [iii], [iv], "Executed ...", "Planned action ...", "[track_"). Those logs are NOT evidence that the target app responded!
 - CRITICAL: A hover tooltip alone (for example, 'Google Chrome' appearing above a dock icon) does NOT prove a click opened the app! For launching an app from the dock/desktop, require the app window, profile picker, menu, or active app indicator to actually open/appear.
 - For `type` actions: set success=true ONLY if the actual requested text (`text` field) is visibly present inside the target application input field in the AFTER screenshot (not in a terminal log).
 - For `click`, `double_click`, `right_click` actions: look for concrete visual response in the target app (focus ring, blinking cursor, highlighted/active input box, opened menu/dialog, toggled state, new window/tab/navigation).
@@ -80,13 +100,13 @@ Rules:
 
 GOAL_CHECK_SYSTEM_PROMPT = """You are Aura's end-of-round overall goal auditor.
 You are given:
-1. The user's FULL original voice command (which may ask for multiple actions across one or more apps).
+1. The FULL assigned goal for this command/track.
 2. The list of subtasks completed and verified so far.
 3. The CURRENT screenshot after the latest subtask finished.
 
 Your job is STRICT:
-- Set complete=true ONLY if EVERY SINGLE clause/action requested in the user's original command has been completed.
-- If ANY part of the user's request has NOT been executed yet (for example, the user asked to open a video AND open the Music app AND play the first album, and only the video was opened), set complete=false and list every unfinished part in `remaining_work`.
+- Set complete=true ONLY if EVERY SINGLE clause/action requested in the assigned goal has been completed.
+- If ANY part of the assigned goal has NOT been executed yet, set complete=false and list every unfinished part in `remaining_work`.
 - Do NOT mark complete=true just because the last planned subtask succeeded.
 - Ignore Aura's own Terminal log window when inspecting the screenshot.
 """
@@ -104,11 +124,51 @@ _MIME_TO_SUFFIX = {
     "audio/aiff": ".aiff",
 }
 
+_TRANSIENT_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+_TRANSIENT_MARKERS = (
+    "UNAVAILABLE",
+    "RESOURCE_EXHAUSTED",
+    "DEADLINE_EXCEEDED",
+    "INTERNAL",
+    "ABORTED",
+    "high demand",
+    "overloaded",
+    "temporarily unavailable",
+    "try again later",
+    "rate limit",
+    "timed out",
+    "connection reset",
+    "connection aborted",
+    "server disconnected",
+)
+
+
+def is_transient_api_error(exc: Exception) -> bool:
+    """Return True for temporary Gemini/network errors that should be retried."""
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+
+    status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and status_code in _TRANSIENT_STATUS_CODES:
+        return True
+
+    text = str(exc)
+    if any(str(code) in text for code in _TRANSIENT_STATUS_CODES):
+        return True
+    lower = text.lower()
+    return any(marker.lower() in lower for marker in _TRANSIENT_MARKERS)
+
 
 class AuraBrain(Protocol):
     """Interface implemented by GeminiClient and MockGeminiClient."""
 
     def transcribe_audio(self, audio_bytes: bytes, mime_type: str = "audio/wav") -> str: ...
+
+    def analyze_and_decompose(
+        self,
+        screenshot: Screenshot,
+        command: str,
+    ) -> TaskDecomposition: ...
 
     def plan_actions(
         self,
@@ -143,15 +203,49 @@ class AuraBrain(Protocol):
 class GeminiClient:
     """Calls Google AI Studio free-tier models via the official google-genai SDK."""
 
-    def __init__(self, config: AuraConfig) -> None:
+    def __init__(
+        self,
+        config: AuraConfig,
+        *,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
         from google import genai
 
         self.config = config
+        self._sleep_fn = sleep_fn
         self._transcribe_client = genai.Client(
             api_key=config.transcribe_api_key,
             http_options={"api_version": "v1beta"},
         )
         self._vision_client = genai.Client(api_key=config.vision_api_key)
+
+    def _call_with_retry(self, label: str, fn: Callable[[], R]) -> R:
+        """Retry transient API failures (e.g. 503 UNAVAILABLE / 429) with exponential backoff."""
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                return fn()
+            except Exception as exc:
+                if not is_transient_api_error(exc):
+                    raise
+                if self.config.api_max_retries > 0 and attempt > self.config.api_max_retries:
+                    raise
+                exp = min(attempt - 1, 6)
+                base_wait = min(
+                    self.config.api_retry_max_wait_seconds,
+                    self.config.api_retry_base_seconds * (2 ** exp),
+                )
+                wait_seconds = min(
+                    self.config.api_retry_max_wait_seconds,
+                    base_wait + random.uniform(0.0, 1.0),
+                )
+                print(
+                    f"[gemini] {label} hit temporary error (retry {attempt}): "
+                    f"{type(exc).__name__}: {str(exc)[:180]}"
+                )
+                print(f"[gemini] Waiting {wait_seconds:.1f}s before retrying {label}...")
+                self._sleep_fn(wait_seconds)
 
     def _build_json_config(
         self,
@@ -184,59 +278,88 @@ class GeminiClient:
 
         if model.startswith("gemini-transcribe"):
             suffix = _MIME_TO_SUFFIX.get(mime_type, ".wav")
-            uploaded_name: str | None = None
-            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-                tmp.write(audio_bytes)
-                tmp_path = Path(tmp.name)
 
-            try:
-                audio_file = self._transcribe_client.files.upload(file=str(tmp_path))
-                uploaded_name = getattr(audio_file, "name", None)
-                interaction = self._transcribe_client.interactions.create(
-                    model=model,
-                    input=[
-                        {
-                            "type": "audio",
-                            "uri": audio_file.uri,
-                            "mime_type": audio_file.mime_type or mime_type,
-                        }
-                    ],
-                    generation_config={
-                        "transcription_config": {
-                            "mode": "smart",
-                        }
-                    },
-                )
-                transcript = (interaction.output_text or "").strip()
-            finally:
-                tmp_path.unlink(missing_ok=True)
-                if uploaded_name:
-                    try:
-                        self._transcribe_client.files.delete(name=uploaded_name)
-                    except Exception:
-                        pass
+            def _do_transcribe() -> str:
+                uploaded_name: str | None = None
+                with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+                    tmp.write(audio_bytes)
+                    tmp_path = Path(tmp.name)
 
+                try:
+                    audio_file = self._transcribe_client.files.upload(file=str(tmp_path))
+                    uploaded_name = getattr(audio_file, "name", None)
+                    interaction = self._transcribe_client.interactions.create(
+                        model=model,
+                        input=[
+                            {
+                                "type": "audio",
+                                "uri": audio_file.uri,
+                                "mime_type": audio_file.mime_type or mime_type,
+                            }
+                        ],
+                        generation_config={
+                            "transcription_config": {
+                                "mode": "smart",
+                            }
+                        },
+                    )
+                    return (interaction.output_text or "").strip()
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+                    if uploaded_name:
+                        try:
+                            self._transcribe_client.files.delete(name=uploaded_name)
+                        except Exception:
+                            pass
+
+            transcript = self._call_with_retry("transcribe_audio", _do_transcribe)
             if not transcript:
-                raise RuntimeError("Transcription returned empty text.")
+                return ""
             return transcript
 
         # Multimodal fallback (e.g., gemini-3.5-flash-lite or gemini-3.8-flash)
         from google.genai import types
 
-        response = self._transcribe_client.models.generate_content(
-            model=model,
-            contents=[
-                types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
-                (
-                    "Transcribe the spoken desktop command verbatim, removing only filler words "
-                    "(like 'um' or 'uh'). Return ONLY the plain command text with no quotes or preamble."
+        def _do_fallback() -> str:
+            response = self._transcribe_client.models.generate_content(
+                model=model,
+                contents=[
+                    types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+                    (
+                        "Transcribe the spoken desktop command verbatim, removing only filler words "
+                        "(like 'um' or 'uh'). Return ONLY the plain command text with no quotes or preamble. "
+                        "If there is no speech, return an empty string."
+                    ),
+                ],
+            )
+            return (response.text or "").strip()
+
+        return self._call_with_retry("transcribe_audio", _do_fallback)
+
+    def analyze_and_decompose(
+        self,
+        screenshot: Screenshot,
+        command: str,
+    ) -> TaskDecomposition:
+        """Analyze the user query and split independent workflows into parallelizable tracks."""
+        from google.genai import types
+
+        def _do_analyze() -> TaskDecomposition:
+            response = self._vision_client.models.generate_content(
+                model=self.config.vision_model,
+                contents=[
+                    types.Part.from_bytes(data=screenshot.png_bytes, mime_type=screenshot.mime_type),
+                    f"User command: {command}",
+                ],
+                config=self._build_json_config(
+                    self.config.vision_model,
+                    TaskDecomposition,
+                    CONTEXT_ANALYZER_SYSTEM_PROMPT,
                 ),
-            ],
-        )
-        transcript = (response.text or "").strip()
-        if not transcript:
-            raise RuntimeError("Transcription returned empty text.")
-        return transcript
+            )
+            return self._parse_structured(response.text, TaskDecomposition)
+
+        return self._call_with_retry("analyze_and_decompose", _do_analyze)
 
     def plan_actions(
         self,
@@ -252,7 +375,7 @@ class GeminiClient:
         from google.genai import types
 
         prompt_parts = [
-            f"User command: {command}",
+            f"Assigned goal: {command}",
             f"Planning round: {round_number}",
             (
                 "Screenshot pixel size (reference only; output 0..1000 normalized coords "
@@ -269,7 +392,7 @@ class GeminiClient:
 
         if remaining_work:
             prompt_parts.append(
-                f"Unfinished work still required to satisfy the user's original command:\n{remaining_work}"
+                f"Unfinished work still required to satisfy the assigned goal:\n{remaining_work}"
             )
 
         if failure_context is not None:
@@ -287,19 +410,22 @@ class GeminiClient:
                 f"Unexecuted remaining subtasks from previous plan:\n{remaining_json}"
             )
 
-        response = self._vision_client.models.generate_content(
-            model=self.config.vision_model,
-            contents=[
-                types.Part.from_bytes(data=screenshot.png_bytes, mime_type=screenshot.mime_type),
-                "\n\n".join(prompt_parts),
-            ],
-            config=self._build_json_config(
-                self.config.vision_model,
-                ActionPlan,
-                PLANNER_SYSTEM_PROMPT,
-            ),
-        )
-        return self._parse_structured(response.text, ActionPlan)
+        def _do_plan() -> ActionPlan:
+            response = self._vision_client.models.generate_content(
+                model=self.config.vision_model,
+                contents=[
+                    types.Part.from_bytes(data=screenshot.png_bytes, mime_type=screenshot.mime_type),
+                    "\n\n".join(prompt_parts),
+                ],
+                config=self._build_json_config(
+                    self.config.vision_model,
+                    ActionPlan,
+                    PLANNER_SYSTEM_PROMPT,
+                ),
+            )
+            return self._parse_structured(response.text, ActionPlan)
+
+        return self._call_with_retry("plan_actions", _do_plan)
 
     def validate_action(
         self,
@@ -320,25 +446,28 @@ class GeminiClient:
             else "Pixel diff check: BEFORE and AFTER screenshots differ (remember: IGNORE any terminal log window!)."
         )
 
-        response = self._vision_client.models.generate_content(
-            model=self.config.validation_model,
-            contents=[
-                f"Overall user command (context only): {command}",
-                f"Subtask being validated: Step {step_number} of {total_steps}",
-                f"Executed subtask JSON:\n{action.model_dump_json(indent=2, exclude_none=True)}",
-                unchanged_note,
-                "BEFORE screenshot:",
-                types.Part.from_bytes(data=before.png_bytes, mime_type=before.mime_type),
-                "AFTER screenshot:",
-                types.Part.from_bytes(data=after.png_bytes, mime_type=after.mime_type),
-            ],
-            config=self._build_json_config(
-                self.config.validation_model,
-                ValidationResult,
-                VALIDATOR_SYSTEM_PROMPT,
-            ),
-        )
-        return self._parse_structured(response.text, ValidationResult)
+        def _do_validate() -> ValidationResult:
+            response = self._vision_client.models.generate_content(
+                model=self.config.validation_model,
+                contents=[
+                    f"Assigned goal (context only): {command}",
+                    f"Subtask being validated: Step {step_number} of {total_steps}",
+                    f"Executed subtask JSON:\n{action.model_dump_json(indent=2, exclude_none=True)}",
+                    unchanged_note,
+                    "BEFORE screenshot:",
+                    types.Part.from_bytes(data=before.png_bytes, mime_type=before.mime_type),
+                    "AFTER screenshot:",
+                    types.Part.from_bytes(data=after.png_bytes, mime_type=after.mime_type),
+                ],
+                config=self._build_json_config(
+                    self.config.validation_model,
+                    ValidationResult,
+                    VALIDATOR_SYSTEM_PROMPT,
+                ),
+            )
+            return self._parse_structured(response.text, ValidationResult)
+
+        return self._call_with_retry("validate_action", _do_validate)
 
     def check_goal_complete(
         self,
@@ -346,32 +475,36 @@ class GeminiClient:
         command: str,
         completed_steps: list[ActionCommand],
     ) -> GoalCheckResult:
-        """Audit whether EVERY part of the user's original command is now finished."""
+        """Audit whether EVERY part of the assigned goal is now finished."""
         from google.genai import types
 
         completed_json = json.dumps(
             [step.model_dump(mode="json", exclude_none=True) for step in completed_steps],
             indent=2,
         )
-        response = self._vision_client.models.generate_content(
-            model=self.config.validation_model,
-            contents=[
-                f"FULL original user command: {command}",
-                f"Completed & verified subtasks so far:\n{completed_json}",
-                "CURRENT screenshot:",
-                types.Part.from_bytes(data=screenshot.png_bytes, mime_type=screenshot.mime_type),
-            ],
-            config=self._build_json_config(
-                self.config.validation_model,
-                GoalCheckResult,
-                GOAL_CHECK_SYSTEM_PROMPT,
-            ),
-        )
-        return self._parse_structured(response.text, GoalCheckResult)
+
+        def _do_check() -> GoalCheckResult:
+            response = self._vision_client.models.generate_content(
+                model=self.config.validation_model,
+                contents=[
+                    f"FULL assigned goal: {command}",
+                    f"Completed & verified subtasks so far:\n{completed_json}",
+                    "CURRENT screenshot:",
+                    types.Part.from_bytes(data=screenshot.png_bytes, mime_type=screenshot.mime_type),
+                ],
+                config=self._build_json_config(
+                    self.config.validation_model,
+                    GoalCheckResult,
+                    GOAL_CHECK_SYSTEM_PROMPT,
+                ),
+            )
+            return self._parse_structured(response.text, GoalCheckResult)
+
+        return self._call_with_retry("check_goal_complete", _do_check)
 
 
 class MockGeminiClient:
-    """Deterministic fake client for testing multi-subtask execution & replanning without API keys."""
+    """Deterministic fake client for testing parallel execution & replanning without API keys."""
 
     def __init__(self, *, fail_first_validation: bool = False) -> None:
         self.fail_first_validation = fail_first_validation
@@ -379,6 +512,45 @@ class MockGeminiClient:
 
     def transcribe_audio(self, audio_bytes: bytes, mime_type: str = "audio/wav") -> str:  # noqa: ARG002
         return "Click the chat input box and type Navneet Krishnan"
+
+    def analyze_and_decompose(
+        self,
+        screenshot: Screenshot,  # noqa: ARG002
+        command: str,
+    ) -> TaskDecomposition:
+        lower = command.lower()
+        if "music" in lower and ("movie" in lower or "video" in lower):
+            return TaskDecomposition(
+                overall_goal=command,
+                tracks=[
+                    TaskTrack(
+                        track_id="track_1",
+                        name="Movie playback",
+                        goal="Open the movie from the Downloads window.",
+                        depends_on=[],
+                        reasoning="Independent Finder/video workflow.",
+                    ),
+                    TaskTrack(
+                        track_id="track_2",
+                        name="Music app",
+                        goal="Open the Music app from the Dock and play the first album.",
+                        depends_on=[],
+                        reasoning="Independent Music app workflow.",
+                    ),
+                ],
+            )
+        return TaskDecomposition(
+            overall_goal=command,
+            tracks=[
+                TaskTrack(
+                    track_id="track_1",
+                    name="Primary task",
+                    goal=command,
+                    depends_on=[],
+                    reasoning="Single sequential workflow.",
+                )
+            ],
+        )
 
     def plan_actions(
         self,
