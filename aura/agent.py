@@ -73,6 +73,8 @@ class AuraAgent:
         assigned_zone: NormalizedBox | None = None,
         log_prefix: str = "",
         run_dir_override: Path | None = None,
+        cancel_event: threading.Event | None = None,
+        step_callback: Callable[[str], None] | None = None,
     ) -> None:
         self.config = config
         self.brain = brain
@@ -88,6 +90,8 @@ class AuraAgent:
         self.assigned_zone = assigned_zone
         self.log_prefix = log_prefix
         self.run_dir_override = run_dir_override
+        self.cancel_event = cancel_event
+        self.step_callback = step_callback
 
     def _log(self, msg: str) -> None:
         if not self.log_prefix:
@@ -179,6 +183,9 @@ class AuraAgent:
         last_after_shot: Screenshot | None = None
 
         while max_rounds is None or round_num < max_rounds:
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                final_message = "Stopped by user."
+                break
             round_num += 1
             retry_label = (
                 f"failures: {failure_rounds} (unlimited)"
@@ -186,6 +193,8 @@ class AuraAgent:
                 else f"failures: {failure_rounds}/{self.config.max_retries}"
             )
             self._log(f"\n=== Planning Round {round_num} ({retry_label}) ===")
+            if self.step_callback is not None:
+                self.step_callback(f"Planning round {round_num}...")
 
             # Snapshot screen version before planning so we detect if another parallel track moved the screen
             if self.screen_state is not None and self.input_lock is not None:
@@ -252,6 +261,10 @@ class AuraAgent:
 
                 try:
                     for step_idx, step in enumerate(plan.steps, start=1):
+                        if self.cancel_event is not None and self.cancel_event.is_set():
+                            final_message = "Stopped by user."
+                            aborted = True
+                            break
                         # Re-ground on a fresh screenshot before executing a step whose target wasn't visible yet
                         # or any pointer click immediately after a scroll (coordinates shifted!).
                         ungrounded_pointer = step.action in pointer_actions and (step.x is None or step.y is None)
@@ -277,6 +290,8 @@ class AuraAgent:
                         global_attempt += 1
                         prefix = f"round_{round_num}_step_{step_idx}"
                         self._log(f"\n--- Round {round_num} | Subtask {step_idx}/{total_steps}: {step.action.value} ---")
+                        if self.step_callback is not None:
+                            self.step_callback(f"{step.action.value} · {step.target_description}")
 
                         # Early-exit terminal actions
                         if step.action in (ActionType.DONE, ActionType.CANNOT_COMPLETE):

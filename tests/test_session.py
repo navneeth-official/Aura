@@ -16,14 +16,24 @@ def test_is_quit_command():
 
 
 def test_parse_wake_utterance():
+    # Default wake phrase: "Hey Aura"
     assert parse_wake_utterance("Quit Aura") == ("quit", None)
-    assert parse_wake_utterance("Aura") == ("wake", None)
-    assert parse_wake_utterance("aura.") == ("wake", None)
-    assert parse_wake_utterance("Aura, open Chrome and play music") == (
+    assert parse_wake_utterance("Hey Aura") == ("wake", None)
+    assert parse_wake_utterance("Hey, Aura!") == ("wake", None)
+    assert parse_wake_utterance("Hey Ahora.") == ("wake", None)  # common STT variant
+    assert parse_wake_utterance("Hey Aura, open Chrome and play music") == (
         "wake",
         "open Chrome and play music",
     )
     assert parse_wake_utterance("just background chatter") == ("ignore", None)
+    assert parse_wake_utterance("Aura") == ("ignore", None)  # requires "Hey Aura" by default
+
+    # Explicit custom/legacy wake word still supported
+    assert parse_wake_utterance("Aura", wake_word="aura") == ("wake", None)
+    assert parse_wake_utterance("Aura, open Chrome and play music", wake_word="aura") == (
+        "wake",
+        "open Chrome and play music",
+    )
 
 
 class FakeSessionBrain:
@@ -52,7 +62,8 @@ class FakeRunner:
         )
 
 
-def test_voice_session_stays_alive_wakes_on_aura_and_exits_only_on_quit(tmp_path: Path):
+def test_voice_session_stays_alive_wakes_on_hey_aura_and_exits_only_on_quit(tmp_path: Path):
+    events = []
     cfg = AuraConfig(
         gemini_api_key="test",
         transcribe_api_key="test",
@@ -60,15 +71,16 @@ def test_voice_session_stays_alive_wakes_on_aura_and_exits_only_on_quit(tmp_path
         runs_dir=tmp_path / "runs",
         save_artifacts=False,
         silence_rms_threshold=300.0,
+        wake_word="hey aura",
     )
     brain = FakeSessionBrain(
         [
-            "Open Finder",                 # initial command
-            "random background noise",     # wake chunk without wake word (ignored)
-            "Aura",                        # standalone wake word
-            "Open Music",                  # follow-up command captured after waking
-            "Aura play the first album",   # inline wake + command
-            "Quit Aura",                   # explicit exit
+            "Open Finder",                     # initial command (wakes on launch)
+            "random background noise",         # wake chunk without wake word (ignored)
+            "Hey Aura",                        # standalone wake phrase
+            "Open Music",                      # follow-up command captured after waking
+            "Hey Aura play the first album",   # inline wake + command
+            "Quit Aura",                       # explicit exit
         ]
     )
     runner = FakeRunner(fail_first=True)  # verify errors don't kill the session
@@ -90,6 +102,7 @@ def test_voice_session_stays_alive_wakes_on_aura_and_exits_only_on_quit(tmp_path
         record_initial_fn=lambda: (b"init", "audio/wav"),
         record_chunk_fn=lambda: next(chunks),
         record_command_fn=lambda: (b"cmd", "audio/wav"),
+        on_event=events.append,
     )
 
     assert exit_code == 0
@@ -100,3 +113,9 @@ def test_voice_session_stays_alive_wakes_on_aura_and_exits_only_on_quit(tmp_path
     ]
     # Silent chunk was NOT sent to transcribe_audio
     assert brain.calls == 6
+    # Verify UI lifecycle transitions: wakes on launch -> sleeps -> wakes -> done -> sleeps
+    statuses = [e.status for e in events]
+    assert statuses[0] == "listening"
+    assert "sleeping" in statuses
+    assert "done" in statuses
+

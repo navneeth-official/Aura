@@ -41,12 +41,14 @@ class AuraConfig:
     dock_reserve_px: int = 84
     window_gap_px: int = 8
     # Continuous voice session / wake-word settings
-    wake_word: str = "aura"
+    wake_word: str = "hey aura"
     quit_phrase: str = "quit aura"
     wake_chunk_seconds: float = 3.0
     silence_rms_threshold: float = 300.0
     command_silence_seconds: float = 1.6
     command_max_seconds: float = 20.0
+    # Desktop HUD behavior (hide Aura's own floating pill during screenshots by default, like Skydive)
+    hide_hud_during_capture: bool = True
 
     @classmethod
     def from_env(
@@ -121,10 +123,11 @@ class AuraConfig:
             menu_bar_reserve_px=int(os.getenv("MENU_BAR_RESERVE_PX", "28")),
             dock_reserve_px=int(os.getenv("DOCK_RESERVE_PX", "84")),
             window_gap_px=int(os.getenv("WINDOW_GAP_PX", "8")),
-            wake_word=os.getenv("WAKE_WORD", "aura").strip().lower(),
+            wake_word=os.getenv("WAKE_WORD", "hey aura").strip().lower(),
             quit_phrase=os.getenv("QUIT_PHRASE", "quit aura").strip().lower(),
             wake_chunk_seconds=float(os.getenv("WAKE_CHUNK_SECONDS", "3.0")),
             silence_rms_threshold=float(os.getenv("SILENCE_RMS_THRESHOLD", "300.0")),
             command_silence_seconds=float(os.getenv("COMMAND_SILENCE_SECONDS", "1.6")),
             command_max_seconds=float(os.getenv("COMMAND_MAX_SECONDS", "20.0")),
+            hide_hud_during_capture=_env_bool("HIDE_HUD_DURING_CAPTURE", True),
         )

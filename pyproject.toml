@@ -26,6 +26,7 @@ dev = [
 
 [project.scripts]
 aura = "aura.main:main"
+aura-app = "aura.desktop:main"
 
 [tool.setuptools.packages.find]
 include = ["aura*"]

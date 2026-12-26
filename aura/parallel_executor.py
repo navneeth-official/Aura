@@ -11,6 +11,7 @@ from typing import Callable
 
 from aura.agent import AuraAgent, ScreenState
 from aura.config import AuraConfig
+from aura.events import AuraUIEvent, EventCallback, TrackProgressItem
 from aura.executor import ActionExecutor
 from aura.gemini_client import AuraBrain
 from aura.schemas import (
@@ -56,6 +57,8 @@ class ParallelExecutor:
         maximize_window_fn: Callable[[str], int] | None = None,
         minimize_windows_fn: Callable[[str], list[str]] | None = None,
         restore_and_tile_fn: Callable[[list[str], str], int] | None = None,
+        cancel_event: threading.Event | None = None,
+        on_event: EventCallback | None = None,
     ) -> None:
         self.config = config
         self.brain = brain
@@ -77,6 +80,16 @@ class ParallelExecutor:
         self.restore_and_tile_fn = restore_and_tile_fn or (
             lambda apps, reason="": restore_and_tile_windows(config, apps or None, reason=reason)
         )
+        self.cancel_event = cancel_event
+        self.on_event = on_event
+
+    def _emit_event(self, event: AuraUIEvent) -> None:
+        if self.on_event is None:
+            return
+        try:
+            self.on_event(event)
+        except Exception:
+            pass
 
     def _create_run_dir(self) -> Path | None:
         if not self.config.save_artifacts:
@@ -112,6 +125,7 @@ class ParallelExecutor:
         window_fn: Callable[[str], int] | None = None,
         label_prefix: str = "",
         use_track_subdir: bool = False,
+        step_callback: Callable[[str], None] | None = None,
     ) -> TrackSummary:
         track_dir = (run_dir / "tracks" / track.track_id) if (run_dir is not None and use_track_subdir) else run_dir
         agent = AuraAgent(
@@ -126,6 +140,8 @@ class ParallelExecutor:
             assigned_zone=assigned_zone,
             log_prefix=label_prefix,
             run_dir_override=track_dir,
+            cancel_event=self.cancel_event,
+            step_callback=step_callback,
         )
         summary = agent.run(track.goal)
         return TrackSummary(
@@ -157,8 +173,36 @@ class ParallelExecutor:
         touched_apps: list[str] = []
         seen_apps: set[str] = set()
         failed_at: TrackSummary | None = None
+        cancelled = False
+
+        progress: list[TrackProgressItem] = [
+            TrackProgressItem(track_id=t.track_id, name=t.name, status="pending")
+            for t in tracks
+        ]
+        self._emit_event(
+            AuraUIEvent(
+                status="working",
+                headline=f"Running 0/{total} task(s)",
+                detail=f"Starting {tracks[0].name}..." if tracks else "",
+                transcript=command,
+                tracks=list(progress),
+            )
+        )
 
         for idx, track in enumerate(tracks, start=1):
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                cancelled = True
+                ordered_tracks.append(
+                    TrackSummary(
+                        track_id=track.track_id,
+                        name=track.name,
+                        goal=track.goal,
+                        success=False,
+                        final_message="Stopped by user.",
+                    )
+                )
+                continue
+
             if failed_at is not None:
                 ordered_tracks.append(
                     TrackSummary(
@@ -174,8 +218,32 @@ class ParallelExecutor:
                 )
                 continue
 
+            progress[idx - 1] = TrackProgressItem(track_id=track.track_id, name=track.name, status="active")
+            self._emit_event(
+                AuraUIEvent(
+                    status="working",
+                    headline=f"Task {idx}/{total} · {track.name}",
+                    detail=track.goal[:96],
+                    transcript=command,
+                    tracks=list(progress),
+                    log_line=f"Starting task {idx}/{total}: {track.name}",
+                )
+            )
+
             print(f"\n[sequential] === Task {idx}/{total}: {track.track_id} ({track.name}) ===")
             print(f"[sequential] Goal: {track.goal}")
+
+            def _on_step(step_text: str, _idx: int = idx, _name: str = track.name) -> None:
+                self._emit_event(
+                    AuraUIEvent(
+                        status="working",
+                        headline=f"Task {_idx}/{total} · {_name}",
+                        detail=step_text[:96],
+                        transcript=command,
+                        tracks=list(progress),
+                        log_line=f"[{_name}] {step_text}",
+                    )
+                )
 
             prefix = f"[task {idx}/{total} | {track.name}]" if total > 1 else ""
             res = self._run_track(
@@ -187,6 +255,7 @@ class ParallelExecutor:
                 window_fn=self.maximize_window_fn,
                 label_prefix=prefix,
                 use_track_subdir=total > 1,
+                step_callback=_on_step,
             )
             ordered_tracks.append(res)
             all_completed.extend(res.completed_steps)
@@ -196,6 +265,26 @@ class ParallelExecutor:
                 f"[sequential] Finished task {idx}/{total}: {res.track_id} ({res.name}) "
                 f"success={res.success}: {res.final_message}"
             )
+
+            progress[idx - 1] = TrackProgressItem(
+                track_id=track.track_id,
+                name=track.name,
+                status="done" if res.success else "failed",
+            )
+            self._emit_event(
+                AuraUIEvent(
+                    status="working" if res.success else "stopped" if (self.cancel_event and self.cancel_event.is_set()) else "error",
+                    headline=f"Task {idx}/{total} · {track.name}",
+                    detail=res.final_message[:96],
+                    transcript=command,
+                    tracks=list(progress),
+                    log_line=f"Finished {track.name}: {'OK' if res.success else res.final_message}",
+                )
+            )
+
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                cancelled = True
+                continue
 
             # Minimize/hide this task's app window(s) before opening the next app
             # (or before restoring all windows together at the end).
@@ -212,15 +301,26 @@ class ParallelExecutor:
                     "did not complete."
                 )
 
-        all_ok = all(ts.success for ts in ordered_tracks)
+        all_ok = (not cancelled) and all(ts.success for ts in ordered_tracks)
         succeeded_count = sum(1 for ts in ordered_tracks if ts.success)
 
         # After ALL tasks complete, restore every task window and tile them for one-glance confirmation
         if all_ok and total > 0:
             print("\n[window] All tasks completed! Restoring and arranging all windows for final review...")
+            self._emit_event(
+                AuraUIEvent(
+                    status="working",
+                    headline="Arranging windows...",
+                    detail="Restoring all completed task windows side-by-side",
+                    transcript=command,
+                    tracks=list(progress),
+                )
+            )
             self.restore_and_tile_fn(touched_apps, "final overview of all completed tasks")
 
-        if all_ok:
+        if cancelled:
+            final_message = f"Stopped by user after {succeeded_count}/{total} task(s)."
+        elif all_ok:
             final_message = (
                 f"Successfully completed all {total}/{total} sequential task(s) "
                 f"({len(all_completed)} total subtask(s))."
