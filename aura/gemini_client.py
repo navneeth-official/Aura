@@ -18,6 +18,7 @@ from aura.schemas import (
     ActionType,
     FailureContext,
     GoalCheckResult,
+    NormalizedBox,
     TaskDecomposition,
     TaskTrack,
     ValidationResult,
@@ -45,7 +46,8 @@ PLANNER_SYSTEM_PROMPT = """You are Aura, a precise desktop automation planner.
 You are given:
 1. A screenshot of the user's current screen.
 2. A voice command / track goal transcribed to text (which may contain ONE or MANY subtasks).
-3. Optional history of already completed subtasks and failure details if replanning after a failed step.
+3. Optional assigned screen zone (`x=x1..x2, y=y1..y2`) where this track's app window should be positioned/resized so ALL parallel apps stay visible simultaneously.
+4. Optional history of already completed subtasks and failure details if replanning after a failed step.
 
 Your job is to decompose the assigned goal (or the remaining unfinished part of it) into an ordered JSON `ActionPlan` containing a `steps` list of atomic UI subtasks.
 
@@ -64,15 +66,19 @@ Rules:
     2) action="click" on the Music app icon in the Dock (x, y if visible now, or null with needs_fresh_screen=true if covered/obscured)
     3) action="click" on play / first album inside Music (x=null, y=null, needs_fresh_screen=true)
 - Keep every keyboard typing input as ONE single `type` subtask containing the full string to type (never split a sentence/name across multiple `type` steps).
-- Supported action types: move, click, double_click, right_click, type, press, hotkey, scroll, wait, done, cannot_complete.
+- Supported action types: move, click, double_click, right_click, drag, type, press, hotkey, scroll, wait, done, cannot_complete.
+- MANUAL WINDOW DRAG & RESIZE (`action="drag"`): Use `drag` with start `(x, y)` and destination `(end_x, end_y)` in normalized `0..1000` coords to grab a window's titlebar and move it, OR grab its bottom-right/side edge and resize it into this track's assigned screen zone so ALL parallel apps stay visible at once (above the Dock)!
 - Always emit a `click` step before a `type` step when the target input field is not already focused.
-- Use normalized coordinates in the 0..1000 range for x and y:
+- Use normalized coordinates in the 0..1000 range for x, y, end_x, and end_y:
   - x = 0 is the left edge, x = 1000 is the right edge.
   - y = 0 is the top edge, y = 1000 is the bottom edge.
 - Target the visual center of the UI element on the current screen. For non-pointer actions (type, press, hotkey, wait) OR pointer actions with needs_fresh_screen=true, leave x and y as null.
 - When the user mentions an exclusion (e.g. "in the chat section, not search bar"), carefully pick the correct target and double-check you are NOT targeting the excluded element.
 - If the screenshot ALREADY satisfies the entire assigned goal, return a single step with action="done".
-- FULLSCREEN & DOCK VISIBILITY: If ANY application is in fullscreen mode or covering the desktop/Dock so you cannot see the Dock or other apps, your FIRST subtask MUST be to exit fullscreen (`hotkey: ["ctrl", "command", "f"]` on macOS, or `press: "escape"`, or `hotkey: ["command", "m"]` to minimize). Keep all apps in resized/windowed mode so the Dock and parallel apps stay visible. NEVER return `cannot_complete` just because an app is in fullscreen or the Dock is hidden!
+- FULLSCREEN, DOCK & ASSIGNED ZONE VISIBILITY:
+  - If ANY application is in fullscreen mode or covering the desktop/Dock so you cannot see the Dock or other apps, your FIRST subtask MUST be to exit fullscreen (`hotkey: ["ctrl", "command", "f"]` on macOS, or `press: "escape"`, or `hotkey: ["command", "m"]` to minimize).
+  - If an assigned screen zone is provided AND this track's app window is visible outside or significantly larger than that zone (overlapping another app or covering the Dock), emit `drag` subtask(s) to move its titlebar and resize its corner/edge into the assigned zone so simultaneous tasks remain clearly visible on one screenshot!
+  - NEVER return `cannot_complete` just because an app is in fullscreen or the Dock is hidden!
 - STRICT `cannot_complete` RULE: Return `cannot_complete` ONLY if the task genuinely cannot be executed due to:
   1) `failure_category="insufficient_info"` — the user's request is missing critical information (e.g. "send a message" without saying to whom or what text), OR
   2) `failure_category="ambiguous_screenshot"` — the screenshot is genuinely ambiguous even after exiting fullscreen/minimizing obstructing windows.
@@ -183,6 +189,7 @@ class AuraBrain(Protocol):
         completed_steps: list[ActionCommand] | None = None,
         failure_context: FailureContext | None = None,
         remaining_work: str | None = None,
+        assigned_zone: NormalizedBox | None = None,
     ) -> ActionPlan: ...
 
     def validate_action(
@@ -374,6 +381,7 @@ class GeminiClient:
         completed_steps: list[ActionCommand] | None = None,
         failure_context: FailureContext | None = None,
         remaining_work: str | None = None,
+        assigned_zone: NormalizedBox | None = None,
     ) -> ActionPlan:
         """Ask Gemini to produce an ordered multi-subtask ActionPlan JSON for the current screenshot."""
         from google.genai import types
@@ -386,6 +394,14 @@ class GeminiClient:
                 f"for pointer actions): {screenshot.width}x{screenshot.height}"
             ),
         ]
+
+        if assigned_zone is not None:
+            prompt_parts.append(
+                f"Assigned screen zone for this track (normalized 0..1000): {assigned_zone.describe()}. "
+                "If this track's app window is already open and covers outside this zone (overlapping "
+                "another app or hiding the Dock), use `action='drag'` on its titlebar/corner (or exit "
+                "fullscreen first) to fit it neatly into this zone so all parallel tasks stay visible."
+            )
 
         if completed_steps:
             completed_json = json.dumps(
@@ -565,6 +581,7 @@ class MockGeminiClient:
         completed_steps: list[ActionCommand] | None = None,
         failure_context: FailureContext | None = None,
         remaining_work: str | None = None,  # noqa: ARG002
+        assigned_zone: NormalizedBox | None = None,  # noqa: ARG002
     ) -> ActionPlan:
         if round_number == 1 or not completed_steps:
             return ActionPlan(

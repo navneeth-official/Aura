@@ -74,22 +74,44 @@ class ActionExecutor:
 
         pixel_x: int | None = None
         pixel_y: int | None = None
+        end_pixel_x: int | None = None
+        end_pixel_y: int | None = None
         pointer_actions = (
             ActionType.MOVE,
             ActionType.CLICK,
             ActionType.DOUBLE_CLICK,
             ActionType.RIGHT_CLICK,
+            ActionType.DRAG,
         )
         if action in pointer_actions or (
             action == ActionType.SCROLL and (command.x is not None or command.y is not None)
         ):
             pixel_x, pixel_y = self._resolve_target(command)
 
+        if action == ActionType.DRAG:
+            if command.end_x is None or command.end_y is None:
+                raise ValueError("Action 'drag' requires both end_x and end_y coordinates.")
+            width, height = self._screen_size()
+            end_pixel_x, end_pixel_y = normalized_to_pixels(
+                command.end_x,
+                command.end_y,
+                width,
+                height,
+                coordinate_space=command.coordinate_space,
+            )
+
         if self.dry_run:
             return ExecutionOutcome(
                 executed=False,
                 dry_run=True,
-                message=self._describe_action(command, pixel_x, pixel_y, prefix="[DRY-RUN] Would"),
+                message=self._describe_action(
+                    command,
+                    pixel_x,
+                    pixel_y,
+                    end_pixel_x,
+                    end_pixel_y,
+                    prefix="[DRY-RUN] Would",
+                ),
                 pixel_x=pixel_x,
                 pixel_y=pixel_y,
             )
@@ -117,6 +139,25 @@ class ActionExecutor:
             if self._gui is None or self.move_duration > 0:
                 time.sleep(0.08)
             gui.rightClick(x=pixel_x, y=pixel_y)
+        elif action == ActionType.DRAG:
+            assert (
+                pixel_x is not None
+                and pixel_y is not None
+                and end_pixel_x is not None
+                and end_pixel_y is not None
+            )
+            drag_dur = command.drag_duration if command.drag_duration is not None else 0.45
+            # Explicit mouseDown -> moveTo -> mouseUp is much more reliable than dragTo on macOS Quartz
+            gui.moveTo(pixel_x, pixel_y, duration=self.move_duration)
+            if self._gui is None or self.move_duration > 0:
+                time.sleep(0.06)
+            gui.mouseDown(x=pixel_x, y=pixel_y, button=command.button.value)
+            if self._gui is None or self.move_duration > 0:
+                time.sleep(0.06)
+            gui.moveTo(end_pixel_x, end_pixel_y, duration=drag_dur)
+            if self._gui is None or self.move_duration > 0:
+                time.sleep(0.06)
+            gui.mouseUp(x=end_pixel_x, y=end_pixel_y, button=command.button.value)
         elif action == ActionType.TYPE:
             if not command.text:
                 raise ValueError("Action 'type' requires non-empty 'text'.")
@@ -147,7 +188,14 @@ class ActionExecutor:
         return ExecutionOutcome(
             executed=True,
             dry_run=False,
-            message=self._describe_action(command, pixel_x, pixel_y, prefix="Executed"),
+            message=self._describe_action(
+                command,
+                pixel_x,
+                pixel_y,
+                end_pixel_x,
+                end_pixel_y,
+                prefix="Executed",
+            ),
             pixel_x=pixel_x,
             pixel_y=pixel_y,
         )
@@ -172,10 +220,19 @@ class ActionExecutor:
         command: ActionCommand,
         pixel_x: int | None,
         pixel_y: int | None,
+        end_pixel_x: int | None = None,
+        end_pixel_y: int | None = None,
         *,
         prefix: str,
     ) -> str:
         coords = f" at ({pixel_x}, {pixel_y})" if pixel_x is not None and pixel_y is not None else ""
+        if command.action == ActionType.DRAG:
+            end_coords = (
+                f"({end_pixel_x}, {end_pixel_y})"
+                if end_pixel_x is not None and end_pixel_y is not None
+                else "(?, ?)"
+            )
+            return f"{prefix} drag ({command.button.value}) from ({pixel_x}, {pixel_y}) to {end_coords} -> {command.target_description}"
         if command.action == ActionType.TYPE:
             return f"{prefix} type {command.text!r}"
         if command.action == ActionType.PRESS:

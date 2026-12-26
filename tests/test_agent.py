@@ -44,6 +44,7 @@ class ScriptedMultiStepBrain:
         completed_steps: list[ActionCommand] | None = None,
         failure_context: FailureContext | None = None,
         remaining_work: str | None = None,
+        assigned_zone=None,
     ) -> ActionPlan:
         self.plan_calls.append(
             {
@@ -52,6 +53,7 @@ class ScriptedMultiStepBrain:
                 "completed_steps": list(completed_steps) if completed_steps else [],
                 "failure_context": failure_context,
                 "remaining_work": remaining_work,
+                "assigned_zone": assigned_zone,
             }
         )
         return self.plans[round_number - 1]

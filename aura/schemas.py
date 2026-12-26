@@ -13,6 +13,7 @@ class ActionType(str, Enum):
     CLICK = "click"
     DOUBLE_CLICK = "double_click"
     RIGHT_CLICK = "right_click"
+    DRAG = "drag"
     TYPE = "type"
     PRESS = "press"
     HOTKEY = "hotkey"
@@ -28,6 +29,18 @@ class MouseButton(str, Enum):
     MIDDLE = "middle"
 
 
+class NormalizedBox(BaseModel):
+    """Normalized 0..1000 screen region assigned to a parallel track so all windows fit visibly."""
+
+    x1: int = Field(ge=0, le=1000)
+    y1: int = Field(ge=0, le=1000)
+    x2: int = Field(ge=0, le=1000)
+    y2: int = Field(ge=0, le=1000)
+
+    def describe(self) -> str:
+        return f"x={self.x1}..{self.x2}, y={self.y1}..{self.y2}"
+
+
 class ActionCommand(BaseModel):
     """Execution command JSON produced by the vision model for the current screenshot."""
 
@@ -36,17 +49,35 @@ class ActionCommand(BaseModel):
         default=None,
         ge=0,
         le=1000,
-        description="Target X coordinate normalized to 0..1000 (0=left edge, 1000=right edge). Required for pointer actions.",
+        description="Start/target X coordinate normalized to 0..1000 (0=left edge, 1000=right edge). Required for pointer actions.",
     )
     y: Optional[int] = Field(
         default=None,
         ge=0,
         le=1000,
-        description="Target Y coordinate normalized to 0..1000 (0=top edge, 1000=bottom edge). Required for pointer actions.",
+        description="Start/target Y coordinate normalized to 0..1000 (0=top edge, 1000=bottom edge). Required for pointer actions.",
+    )
+    end_x: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=1000,
+        description="Destination X coordinate normalized to 0..1000. Required when action is 'drag'.",
+    )
+    end_y: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=1000,
+        description="Destination Y coordinate normalized to 0..1000. Required when action is 'drag'.",
+    )
+    drag_duration: Optional[float] = Field(
+        default=None,
+        ge=0.05,
+        le=5.0,
+        description="Duration in seconds for a 'drag' movement (default ~0.45s).",
     )
     button: MouseButton = Field(
         default=MouseButton.LEFT,
-        description="Mouse button to use for click actions.",
+        description="Mouse button to use for click or drag actions.",
     )
     text: Optional[str] = Field(
         default=None,

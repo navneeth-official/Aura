@@ -17,6 +17,7 @@ from aura.schemas import (
     ActionType,
     AttemptRecord,
     FailureContext,
+    NormalizedBox,
     RunSummary,
 )
 from aura.screen import Screenshot, capture_screenshot
@@ -60,6 +61,7 @@ class AuraAgent:
         input_lock: threading.Lock | None = None,
         screen_state: ScreenState | None = None,
         window_layout_fn: Callable[[str], int] | None = None,
+        assigned_zone: NormalizedBox | None = None,
         log_prefix: str = "",
         run_dir_override: Path | None = None,
     ) -> None:
@@ -74,6 +76,7 @@ class AuraAgent:
         self.input_lock = input_lock
         self.screen_state = screen_state
         self.window_layout_fn = window_layout_fn
+        self.assigned_zone = assigned_zone
         self.log_prefix = log_prefix
         self.run_dir_override = run_dir_override
 
@@ -191,6 +194,7 @@ class AuraAgent:
                 completed_steps=completed_steps or None,
                 failure_context=failure_context,
                 remaining_work=remaining_work,
+                assigned_zone=self.assigned_zone,
             )
 
             plan_path = self._save_text(
@@ -205,7 +209,12 @@ class AuraAgent:
             self._log(f"[ii] Planned {total_steps} subtask(s) for goal: {plan.overall_goal}")
             for idx, step in enumerate(plan.steps, start=1):
                 detail = f" text={step.text!r}" if step.text else ""
-                coords = f" ({step.x}, {step.y})" if step.x is not None and step.y is not None else ""
+                if step.action == ActionType.DRAG and step.end_x is not None and step.end_y is not None:
+                    coords = f" ({step.x}, {step.y}) -> ({step.end_x}, {step.end_y})"
+                elif step.x is not None and step.y is not None:
+                    coords = f" ({step.x}, {step.y})"
+                else:
+                    coords = ""
                 fresh_tag = " [needs fresh screen]" if step.needs_fresh_screen else ""
                 self._log(
                     f"     {idx}. {step.action.value}{coords}{detail}{fresh_tag} "
@@ -347,7 +356,14 @@ class AuraAgent:
                                 and execution.executed
                                 and _should_tile_after(step)
                             ):
-                                self.window_layout_fn(f"after {step.action.value}: {step.target_description}")
+                                if not self.config.dry_run:
+                                    self.sleep_fn(1.0)
+                                arranged = self.window_layout_fn(
+                                    f"after {step.action.value}: {step.target_description}"
+                                )
+                                if arranged > 0:
+                                    self._bump_screen_version()
+                                    planned_version = self._current_screen_version()
 
                             # Step (iv): Capture updated screenshot while still owning input lock
                             after = self.screenshot_fn()

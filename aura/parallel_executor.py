@@ -16,12 +16,13 @@ from aura.gemini_client import AuraBrain
 from aura.schemas import (
     ActionCommand,
     AttemptRecord,
+    NormalizedBox,
     RunSummary,
     TaskTrack,
     TrackSummary,
 )
 from aura.screen import Screenshot, capture_screenshot
-from aura.window_manager import arrange_windows_visible
+from aura.window_manager import arrange_windows_visible, compute_normalized_zones
 
 
 class ParallelExecutor:
@@ -30,8 +31,9 @@ class ParallelExecutor:
     All Gemini calls (planning, validation, goal-checking) run truly in parallel across
     independent tracks. Physical desktop input is serialized via a shared ``threading.Lock``,
     screen mutations bump a shared ``ScreenState`` version so tracks never click stale
-    coordinates on the wrong window, and a final global goal audit verifies EVERY clause
-    of the user's original query before declaring ``success=True``.
+    coordinates on the wrong window, each parallel track gets a non-overlapping screen zone
+    (and automatic resize/drag tiling above the Dock), and a final global goal audit verifies
+    EVERY clause of the user's original query before declaring ``success=True``.
     """
 
     def __init__(
@@ -85,6 +87,7 @@ class ParallelExecutor:
         input_lock: threading.Lock | None,
         screen_state: ScreenState | None,
         *,
+        assigned_zone: NormalizedBox | None = None,
         is_parallel: bool,
     ) -> TrackSummary:
         track_dir = (run_dir / "tracks" / track.track_id) if (run_dir is not None and is_parallel) else run_dir
@@ -98,6 +101,7 @@ class ParallelExecutor:
             input_lock=input_lock,
             screen_state=screen_state,
             window_layout_fn=self.window_layout_fn,
+            assigned_zone=assigned_zone,
             log_prefix=prefix,
             run_dir_override=track_dir,
         )
@@ -148,10 +152,26 @@ class ParallelExecutor:
             ]
 
         is_parallel = len(tracks) > 1
+        zones = (
+            compute_normalized_zones(
+                len(tracks),
+                menu_bar_height=self.config.menu_bar_reserve_px,
+                dock_height=self.config.dock_reserve_px,
+                gap=self.config.window_gap_px,
+            )
+            if is_parallel
+            else [None]
+        )
+        zone_by_track: dict[str, NormalizedBox | None] = {
+            track.track_id: zone for track, zone in zip(tracks, zones)
+        }
+
         print(f"[analyzer] Identified {len(tracks)} track(s):")
         for track in tracks:
             deps = f" (after {', '.join(track.depends_on)})" if track.depends_on else " (parallel)"
-            print(f"  - {track.track_id}: {track.name}{deps} -> {track.goal}")
+            zone = zone_by_track[track.track_id]
+            zone_label = f" [zone {zone.describe()}]" if zone is not None else ""
+            print(f"  - {track.track_id}: {track.name}{deps}{zone_label} -> {track.goal}")
 
         # Single-track fast path (AuraAgent already runs goal_check internally)
         if not is_parallel:
@@ -209,6 +229,7 @@ class ParallelExecutor:
                         run_dir,
                         input_lock,
                         screen_state,
+                        assigned_zone=zone_by_track.get(tid),
                         is_parallel=True,
                     )
                     running[fut] = tid
