@@ -94,6 +94,13 @@ class ActionCommand(BaseModel):
             "Leave x and y as null; Aura will capture a fresh screenshot and ground it after prior steps run."
         ),
     )
+    failure_category: Optional[Literal["insufficient_info", "ambiguous_screenshot"]] = Field(
+        default=None,
+        description=(
+            "Required when action='cannot_complete'. Use 'insufficient_info' if the user's request is missing "
+            "necessary details, or 'ambiguous_screenshot' if the screen cannot be disambiguated even after exiting fullscreen."
+        ),
+    )
 
 
 class ActionPlan(BaseModel):
@@ -237,6 +244,7 @@ class RunSummary(BaseModel):
     attempts: list[AttemptRecord] = Field(default_factory=list)
     tracks: list[TrackSummary] = Field(default_factory=list)
     decomposition_file: Optional[str] = None
+    global_goal_check_file: Optional[str] = None
     final_message: str
     run_dir: Optional[str] = None
 

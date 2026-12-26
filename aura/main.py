@@ -54,7 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-retries",
         type=int,
         default=None,
-        help="Maximum validation-failure replanning attempts per track (default from MAX_RETRIES or 3).",
+        help="Validation-failure replanning limit per track; 0 retries until complete or ambiguous/insufficient info (default from MAX_RETRIES or 0).",
     )
     parser.add_argument(
         "--dry-run",

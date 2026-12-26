@@ -72,8 +72,12 @@ Rules:
 - Target the visual center of the UI element on the current screen. For non-pointer actions (type, press, hotkey, wait) OR pointer actions with needs_fresh_screen=true, leave x and y as null.
 - When the user mentions an exclusion (e.g. "in the chat section, not search bar"), carefully pick the correct target and double-check you are NOT targeting the excluded element.
 - If the screenshot ALREADY satisfies the entire assigned goal, return a single step with action="done".
-- If the request cannot be completed even after performing visible actions on this screen, return a single step with action="cannot_complete" and explain why in reasoning.
-- When replanning (either after a failure, after a screen transition, or when remaining_work is provided): DO NOT repeat subtasks already listed under completed steps (unless focus/state was lost and must be re-acquired). Output ALL remaining subtasks using the current screenshot to fill in exact x, y coordinates for anything visible now and needs_fresh_screen=true for anything not visible yet.
+- FULLSCREEN & DOCK VISIBILITY: If ANY application is in fullscreen mode or covering the desktop/Dock so you cannot see the Dock or other apps, your FIRST subtask MUST be to exit fullscreen (`hotkey: ["ctrl", "command", "f"]` on macOS, or `press: "escape"`, or `hotkey: ["command", "m"]` to minimize). Keep all apps in resized/windowed mode so the Dock and parallel apps stay visible. NEVER return `cannot_complete` just because an app is in fullscreen or the Dock is hidden!
+- STRICT `cannot_complete` RULE: Return `cannot_complete` ONLY if the task genuinely cannot be executed due to:
+  1) `failure_category="insufficient_info"` — the user's request is missing critical information (e.g. "send a message" without saying to whom or what text), OR
+  2) `failure_category="ambiguous_screenshot"` — the screenshot is genuinely ambiguous even after exiting fullscreen/minimizing obstructing windows.
+  Do NOT give up because a button click missed, an app is loading, or another app is temporarily in front.
+- When replanning (either after a failure, after a screen transition, or when remaining_work is provided): DO NOT repeat subtasks already listed under completed steps (unless focus/state was lost and must be re-acquired). Carefully follow any coordinate/action suggestion from the previous validation failure (never repeat the exact same failing coordinates!). Output ALL remaining subtasks using the current screenshot to fill in exact x, y coordinates for anything visible now and needs_fresh_screen=true for anything not visible yet.
 """
 
 VALIDATOR_SYSTEM_PROMPT = """You are Aura's post-action visual verifier.

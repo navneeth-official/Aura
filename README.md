@@ -7,12 +7,15 @@ Parallel, always-on voice-to-desktop agent powered by **Google AI Studio (Gemini
 1. **Voice → Text (`i`)**: Records a spoken command from your microphone (or reads an audio file) and transcribes it using `gemini-transcribe-1` (`mode="smart"`), or any multimodal Gemini model configured in `.env`.
 2. **Context Analyzer & Parallel Tracks**: Analyzes the query and current screenshot into sequential execution `tracks`. Independent workflows (e.g., *open movie in Finder/Elmedia* vs. *open Music app and play an album*) launch **concurrently** so Gemini planning, waiting, and visual verification overlap in parallel. Dependent tracks honor `depends_on`.
 3. **Screenshot → Multi-Step Action Plan JSON (`ii`)**: Each track produces an ordered [`ActionPlan`](aura/schemas.py) JSON with **no limit on subtask count**, normalized `0..1000` coordinates, and `needs_fresh_screen=true` for targets not visible yet.
-4. **Execute & Serialize OS Input (`iii`)**: Executes each subtask in order (`move`, `click`, `double_click`, `right_click`, `type`, `press`, `hotkey`, `scroll`, `wait`). Physical mouse/keyboard input is coordinated through a shared `input_lock`, keeping every keyboard `type` string atomic — and holding focus across `click` + `type` pairs so parallel tracks never steal focus mid-typing.
-5. **Verify Each Subtask, Replan, Audit Goal & Retry (`iv`)**:
+4. **Window Visibility & Serialized Input (`iii`)**:
+   - Exits fullscreen and automatically tiles visible app windows side-by-side above the Dock (`aura/window_manager.py`, `AUTO_TILE_WINDOWS=true`) so parallel actions remain clearly visible and the Dock is never hidden.
+   - Physical mouse/keyboard input is coordinated through a shared `input_lock`, keeping every keyboard `type` string atomic — and holding focus across `click` + `type` pairs.
+   - A shared `ScreenState` version guard stops any parallel track from clicking stale coordinates if another track just changed the screen — it re-plans on a fresh screenshot instead.
+5. **Verify Each Subtask, Unlimited Retries & Strict Global Goal Audit (`iv`)**:
    - Compares **before vs. after** screenshots per subtask (ignoring Aura's own Terminal logs and bare dock hover tooltips).
-   - If a subtask fails, stops that track and replans from the failed step.
-   - Audits overall goal completion (`check_goal_complete`) before marking a track done.
-   - Transient API errors (`503 UNAVAILABLE`, `429 RESOURCE_EXHAUSTED`, `504`, network drops) automatically retry with exponential backoff (`API_MAX_RETRIES=0` retries indefinitely until recovery) instead of crashing the run.
+   - `MAX_RETRIES=0` (default) retries indefinitely until every subtask succeeds — Aura only reports failure if the task genuinely cannot proceed due to **insufficient info** or an **ambiguous screenshot** (`failure_category`).
+   - Runs a final **global `check_goal_complete` audit** against the **full original user query** after parallel tracks finish (`global_goal_check.json`). `Success: True` is reported **only** when every clause of the request is complete.
+   - Transient API errors (`503 UNAVAILABLE`, `429 RESOURCE_EXHAUSTED`, `504`, network drops) automatically retry with exponential backoff (`API_MAX_RETRIES=0` retries forever).
 6. **Always-On Wake Word**: In default mic mode (`python -m aura`), Aura stays running after each command finishes:
    - Say **"Aura"** to wake it up for the next query (or **"Aura, open Chrome..."** in one sentence).
    - Say **"Quit Aura"** explicitly to stop it cleanly (`Ctrl+C` also aborts).
@@ -20,6 +23,7 @@ Parallel, always-on voice-to-desktop agent powered by **Google AI Studio (Gemini
 Artifacts are saved under `runs/<timestamp>/`:
 - `transcript.txt`
 - `decomposition.json`
+- `global_goal_check.json` (on multi-track runs)
 - `tracks/<track_id>/` (when running multiple tracks in parallel) with `round_<r>_plan.json`, `round_<r>_step_<s>_{before.png,action.json,after.png,validation.json}`, `round_<r>_goal_check.json`, and `run_summary.json`
 
 ## Project Layout

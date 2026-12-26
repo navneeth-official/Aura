@@ -403,3 +403,121 @@ def test_agent_continues_when_goal_check_finds_remaining_work(tmp_path: Path):
     assert (Path(summary.run_dir) / "round_2_goal_check.json").is_file()
 
 
+def test_agent_unlimited_retries_recovers_after_many_failures(tmp_path: Path):
+    cfg = _make_config(tmp_path, max_retries=0)
+    click_store = ActionCommand(
+        action=ActionType.CLICK,
+        x=87,
+        y=72,
+        target_description="STORE tab",
+        reasoning="Try clicking STORE tab",
+    )
+    click_store_fixed = ActionCommand(
+        action=ActionType.CLICK,
+        x=55,
+        y=72,
+        target_description="STORE tab",
+        reasoning="Adjusted left per suggestion",
+    )
+    brain = ScriptedMultiStepBrain(
+        plans=[
+            ActionPlan(overall_goal="Open STORE", steps=[click_store]),
+            ActionPlan(overall_goal="Open STORE", steps=[click_store]),
+            ActionPlan(overall_goal="Open STORE", steps=[click_store]),
+            ActionPlan(overall_goal="Open STORE", steps=[click_store]),
+            ActionPlan(overall_goal="Open STORE", steps=[click_store_fixed]),
+        ],
+        validations=[
+            ValidationResult(success=False, reason="Missed 1"),
+            ValidationResult(success=False, reason="Missed 2"),
+            ValidationResult(success=False, reason="Missed 3"),
+            ValidationResult(success=False, reason="Missed 4"),
+            ValidationResult(success=True, reason="STORE tab opened"),
+        ],
+    )
+    agent = AuraAgent(
+        config=cfg,
+        brain=brain,
+        executor=ActionExecutor(dry_run=True, fallback_screen_size=(1920, 1080)),
+        screenshot_fn=lambda: make_placeholder_screenshot(200, 120),
+        sleep_fn=lambda _: None,
+    )
+    summary = agent.run("Open STORE tab")
+    assert summary.success is True
+    assert len(summary.attempts) == 5
+
+
+def test_agent_cannot_complete_reports_failure_category(tmp_path: Path):
+    cfg = _make_config(tmp_path, max_retries=0)
+    blocked_agent = AuraAgent(
+        config=cfg,
+        brain=ScriptedMultiStepBrain(
+            plans=[
+                ActionPlan(
+                    overall_goal="Send message",
+                    steps=[
+                        ActionCommand(
+                            action=ActionType.CANNOT_COMPLETE,
+                            failure_category="insufficient_info",
+                            target_description="Chat",
+                            reasoning="User did not specify which contact to message",
+                        )
+                    ],
+                )
+            ],
+            validations=[],
+        ),
+        executor=ActionExecutor(dry_run=True),
+        screenshot_fn=lambda: make_placeholder_screenshot(200, 120),
+        sleep_fn=lambda _: None,
+    )
+    summary = blocked_agent.run("Send a message")
+    assert summary.success is False
+    assert "insufficient_info" in summary.final_message
+
+
+def test_agent_regrounds_when_screen_state_changes_during_planning(tmp_path: Path):
+    import threading
+    from aura.agent import ScreenState
+
+    cfg = _make_config(tmp_path, max_retries=0)
+    lock = threading.Lock()
+    state = ScreenState(version=0)
+    stale_click = ActionCommand(
+        action=ActionType.CLICK, x=286, y=381, target_description="Music item", reasoning="stale"
+    )
+    fresh_click = ActionCommand(
+        action=ActionType.CLICK, x=300, y=400, target_description="Fresh Music item", reasoning="fresh"
+    )
+
+    class MutatingBrain(ScriptedMultiStepBrain):
+        def plan_actions(self, screenshot, command: str, *, round_number: int = 1, **kwargs):
+            if round_number == 1:
+                # Simulate another parallel track mutating the desktop while we were planning
+                state.bump()
+            return super().plan_actions(screenshot, command, round_number=round_number, **kwargs)
+
+    brain = MutatingBrain(
+        plans=[
+            ActionPlan(overall_goal="Click Music", steps=[stale_click]),
+            ActionPlan(overall_goal="Click Music", steps=[fresh_click]),
+        ],
+        validations=[ValidationResult(success=True, reason="Clicked fresh Music item")],
+    )
+    agent = AuraAgent(
+        config=cfg,
+        brain=brain,
+        executor=ActionExecutor(dry_run=True, fallback_screen_size=(1920, 1080)),
+        screenshot_fn=lambda: make_placeholder_screenshot(200, 120),
+        sleep_fn=lambda _: None,
+        input_lock=lock,
+        screen_state=state,
+    )
+    summary = agent.run("Click Music item")
+    assert summary.success is True
+    # Stale click was skipped without executing!
+    assert len(summary.attempts) == 1
+    assert summary.completed_steps == [fresh_click]
+
+
+

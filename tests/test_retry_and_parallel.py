@@ -103,8 +103,8 @@ class ParallelTestBrain:
     def plan_actions(self, screenshot, command: str, **kwargs) -> ActionPlan:
         with self.lock:
             self.start_order.append(command)
-        if self.barrier is not None:
-            # Proves both tracks call plan_actions concurrently!
+        if self.barrier is not None and kwargs.get("round_number", 1) == 1:
+            # Proves both tracks call plan_actions concurrently on initial planning!
             self.barrier.wait(timeout=2.0)
         if "type" in command.lower():
             return ActionPlan(
@@ -208,3 +208,49 @@ def test_parallel_executor_respects_depends_on_ordering(tmp_path: Path):
     summary = runner.run("Do first then second")
     assert summary.success is True
     assert brain.start_order == ["First task", "Second task"]
+
+
+def test_parallel_executor_global_audit_spawns_followup_and_tiles(tmp_path: Path):
+    cfg = _make_config(tmp_path)
+    tile_calls: list[str] = []
+
+    class FollowupBrain(ParallelTestBrain):
+        def __init__(self) -> None:
+            super().__init__(
+                tracks=[
+                    TaskTrack(track_id="track_1", name="Movie", goal="Open movie", reasoning="independent"),
+                    TaskTrack(track_id="track_2", name="Music", goal="Open music", reasoning="independent"),
+                ]
+            )
+            self.global_checks = 0
+
+        def check_goal_complete(self, screenshot, command: str, completed_steps: list[ActionCommand]) -> GoalCheckResult:
+            # Track-level checks pass immediately; first GLOBAL check catches missing clause
+            if "Open movie and open music and play song" in command:
+                self.global_checks += 1
+                if self.global_checks == 1:
+                    return GoalCheckResult(
+                        complete=False,
+                        reason="Song not played yet",
+                        remaining_work="Play the first song in Music",
+                    )
+            return GoalCheckResult(complete=True, reason="All done")
+
+    brain = FollowupBrain()
+    runner = ParallelExecutor(
+        config=cfg,
+        brain=brain,
+        executor=ActionExecutor(dry_run=True),
+        screenshot_fn=lambda: make_placeholder_screenshot(200, 120),
+        sleep_fn=lambda _: None,
+        window_layout_fn=lambda reason="": (tile_calls.append(reason) or 2),
+    )
+
+    summary = runner.run("Open movie and open music and play song")
+    assert summary.success is True
+    assert len(summary.tracks) == 3
+    assert summary.tracks[2].track_id == "track_followup"
+    assert summary.global_goal_check_file is not None
+    assert "initial desktop setup" in tile_calls
+    assert "final global audit" in tile_calls
+

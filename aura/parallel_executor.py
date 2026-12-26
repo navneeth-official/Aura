@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from aura.agent import AuraAgent
+from aura.agent import AuraAgent, ScreenState
 from aura.config import AuraConfig
 from aura.executor import ActionExecutor
 from aura.gemini_client import AuraBrain
@@ -21,14 +21,17 @@ from aura.schemas import (
     TrackSummary,
 )
 from aura.screen import Screenshot, capture_screenshot
+from aura.window_manager import arrange_windows_visible
 
 
 class ParallelExecutor:
     """Decomposes a voice query into sequential tracks and runs independent tracks concurrently.
 
     All Gemini calls (planning, validation, goal-checking) run truly in parallel across
-    independent tracks, while physical desktop input (mouse/keyboard) is serialized via a
-    shared ``threading.Lock`` so tracks never fight over the cursor or interrupt typing.
+    independent tracks. Physical desktop input is serialized via a shared ``threading.Lock``,
+    screen mutations bump a shared ``ScreenState`` version so tracks never click stale
+    coordinates on the wrong window, and a final global goal audit verifies EVERY clause
+    of the user's original query before declaring ``success=True``.
     """
 
     def __init__(
@@ -38,6 +41,7 @@ class ParallelExecutor:
         executor: ActionExecutor | None = None,
         screenshot_fn: Callable[[], Screenshot] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        window_layout_fn: Callable[[str], int] | None = None,
     ) -> None:
         self.config = config
         self.brain = brain
@@ -47,6 +51,9 @@ class ParallelExecutor:
         )
         self.screenshot_fn = screenshot_fn or capture_screenshot
         self.sleep_fn = sleep_fn
+        self.window_layout_fn = window_layout_fn or (
+            lambda reason="": arrange_windows_visible(config, reason=reason)
+        )
 
     def _create_run_dir(self) -> Path | None:
         if not self.config.save_artifacts:
@@ -76,6 +83,7 @@ class ParallelExecutor:
         track: TaskTrack,
         run_dir: Path | None,
         input_lock: threading.Lock | None,
+        screen_state: ScreenState | None,
         *,
         is_parallel: bool,
     ) -> TrackSummary:
@@ -88,6 +96,8 @@ class ParallelExecutor:
             screenshot_fn=self.screenshot_fn,
             sleep_fn=self.sleep_fn,
             input_lock=input_lock,
+            screen_state=screen_state,
+            window_layout_fn=self.window_layout_fn,
             log_prefix=prefix,
             run_dir_override=track_dir,
         )
@@ -104,13 +114,17 @@ class ParallelExecutor:
         )
 
     def run(self, command: str) -> RunSummary:
-        """Analyze command into tracks and execute independent tracks concurrently."""
+        """Analyze command into tracks, keep windows visible, execute concurrently, and audit full goal."""
         command = command.strip()
         if not command:
             raise ValueError("Command text cannot be empty.")
 
         run_dir = self._create_run_dir()
         self._save_text(run_dir, "transcript.txt", command + "\n")
+
+        # Start from a clean, non-fullscreen desktop so Dock and active apps are visible
+        if self.window_layout_fn is not None:
+            self.window_layout_fn("initial desktop setup")
 
         initial_shot = self.screenshot_fn()
         print("[analyzer] Analyzing command for parallel execution tracks...")
@@ -139,9 +153,9 @@ class ParallelExecutor:
             deps = f" (after {', '.join(track.depends_on)})" if track.depends_on else " (parallel)"
             print(f"  - {track.track_id}: {track.name}{deps} -> {track.goal}")
 
-        # Single-track fast path (zero locking or threading overhead)
+        # Single-track fast path (AuraAgent already runs goal_check internally)
         if not is_parallel:
-            track_summary = self._run_track(tracks[0], run_dir, None, is_parallel=False)
+            track_summary = self._run_track(tracks[0], run_dir, None, None, is_parallel=False)
             summary = RunSummary(
                 transcript=command,
                 success=track_summary.success,
@@ -155,8 +169,9 @@ class ParallelExecutor:
             self._save_text(run_dir, "run_summary.json", summary.model_dump_json(indent=2) + "\n")
             return summary
 
-        # Multi-track DAG scheduler with shared input_lock
+        # Multi-track DAG scheduler with shared input_lock & screen_state staleness guard
         input_lock = threading.Lock()
+        screen_state = ScreenState()
         track_ids = {t.track_id for t in tracks}
         pending: dict[str, TaskTrack] = {t.track_id: t for t in tracks}
         results: dict[str, TrackSummary] = {}
@@ -164,7 +179,6 @@ class ParallelExecutor:
 
         with ThreadPoolExecutor(max_workers=len(tracks)) as pool:
             while pending or running:
-                # Launch all tracks whose dependencies have finished (ignore unknown dep IDs safely)
                 ready_ids = [
                     tid
                     for tid, track in pending.items()
@@ -172,9 +186,7 @@ class ParallelExecutor:
                 ]
 
                 if not ready_ids and not running:
-                    # Cycle guard: break deadlock by running remaining tracks sequentially order
-                    next_id = next(iter(pending))
-                    ready_ids = [next_id]
+                    ready_ids = [next(iter(pending))]
 
                 for tid in ready_ids:
                     track = pending.pop(tid)
@@ -191,7 +203,14 @@ class ParallelExecutor:
                         )
                         continue
                     print(f"[parallel] Launching {track.track_id} ({track.name})...")
-                    fut = pool.submit(self._run_track, track, run_dir, input_lock, is_parallel=True)
+                    fut = pool.submit(
+                        self._run_track,
+                        track,
+                        run_dir,
+                        input_lock,
+                        screen_state,
+                        is_parallel=True,
+                    )
                     running[fut] = tid
 
                 if running:
@@ -222,12 +241,62 @@ class ParallelExecutor:
             all_completed.extend(ts.completed_steps)
             all_attempts.extend(ts.attempts)
 
-        all_ok = all(ts.success for ts in ordered_tracks)
+        all_tracks_ok = all(ts.success for ts in ordered_tracks)
+        global_goal_check_path: str | None = None
+        all_ok = all_tracks_ok
+
+        # Final global audit: ONLY report Success=True if ALL clauses of the original user query are complete
+        if all_tracks_ok:
+            if self.window_layout_fn is not None:
+                self.window_layout_fn("final global audit")
+            final_shot = self.screenshot_fn()
+            print("\n[audit] Running final global goal check against full user query...")
+            global_check = self.brain.check_goal_complete(final_shot, command, all_completed)
+            global_goal_check_path = self._save_text(
+                run_dir,
+                "global_goal_check.json",
+                global_check.model_dump_json(indent=2) + "\n",
+            )
+            print(f"[audit] Global goal complete={global_check.complete}: {global_check.reason}")
+
+            if not global_check.complete:
+                followup_goal = global_check.remaining_work or global_check.reason
+                print(f"[audit] Finishing remaining work: {followup_goal}")
+                followup_track = TaskTrack(
+                    track_id="track_followup",
+                    name="Remaining work",
+                    goal=followup_goal,
+                    depends_on=[],
+                    reasoning="Follow-up track spawned by final global goal audit.",
+                )
+                followup_summary = self._run_track(
+                    followup_track,
+                    run_dir,
+                    input_lock,
+                    screen_state,
+                    is_parallel=True,
+                )
+                ordered_tracks.append(followup_summary)
+                all_completed.extend(followup_summary.completed_steps)
+                all_attempts.extend(followup_summary.attempts)
+                all_ok = followup_summary.success
+
         succeeded_count = sum(1 for ts in ordered_tracks if ts.success)
-        final_message = (
-            f"Completed {succeeded_count}/{len(ordered_tracks)} parallel track(s) "
-            f"({len(all_completed)} total subtask(s))."
-        )
+        if all_ok:
+            final_message = (
+                f"Successfully completed all {len(ordered_tracks)}/{len(ordered_tracks)} track(s) "
+                f"({len(all_completed)} total subtask(s))."
+            )
+        else:
+            failed_msgs = [
+                f"{ts.track_id} ({ts.name}): {ts.final_message}"
+                for ts in ordered_tracks
+                if not ts.success
+            ]
+            final_message = (
+                f"Incomplete — {succeeded_count}/{len(ordered_tracks)} track(s) succeeded. "
+                + " | ".join(failed_msgs)
+            )
 
         summary = RunSummary(
             transcript=command,
@@ -236,6 +305,7 @@ class ParallelExecutor:
             attempts=all_attempts,
             tracks=ordered_tracks,
             decomposition_file=decomposition_path,
+            global_goal_check_file=global_goal_check_path,
             final_message=final_message,
             run_dir=str(run_dir) if run_dir is not None else None,
         )

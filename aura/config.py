@@ -17,7 +17,7 @@ class AuraConfig:
     transcribe_model: str = "gemini-transcribe-1"
     vision_model: str = "gemini-3.5-flash-lite"
     validation_model: str = "gemini-3.5-flash-lite"
-    max_retries: int = 3
+    max_retries: int = 0
     action_settle_seconds: float = 0.8
     mouse_move_duration: float = 0.25
     sample_rate: int = 16000
@@ -28,6 +28,11 @@ class AuraConfig:
     api_max_retries: int = 0
     api_retry_base_seconds: float = 2.0
     api_retry_max_wait_seconds: float = 30.0
+    # Window management (exit fullscreen, keep Dock visible, tile open app windows for parallel visibility)
+    auto_tile_windows: bool = True
+    menu_bar_reserve_px: int = 28
+    dock_reserve_px: int = 84
+    window_gap_px: int = 8
     # Continuous voice session / wake-word settings
     wake_word: str = "aura"
     quit_phrase: str = "quit aura"
@@ -63,13 +68,16 @@ class AuraConfig:
         validation_model = os.getenv("VALIDATION_MODEL", "").strip() or vision_model
         transcribe_model = os.getenv("TRANSCRIBE_MODEL", "gemini-transcribe-1").strip()
 
-        retries = max_retries if max_retries is not None else int(os.getenv("MAX_RETRIES", "3"))
-        if retries < 1:
-            raise ValueError("max_retries must be >= 1")
+        retries = max_retries if max_retries is not None else int(os.getenv("MAX_RETRIES", "0"))
+        if retries < 0:
+            raise ValueError("max_retries must be >= 0 (0 = retry indefinitely)")
 
         api_max_retries = int(os.getenv("API_MAX_RETRIES", "0"))
         if api_max_retries < 0:
             raise ValueError("api_max_retries must be >= 0 (0 = retry indefinitely)")
+
+        auto_tile_raw = os.getenv("AUTO_TILE_WINDOWS", "true").strip().lower()
+        auto_tile_windows = auto_tile_raw not in ("0", "false", "no", "off")
 
         return cls(
             gemini_api_key=base_key,
@@ -88,6 +96,10 @@ class AuraConfig:
             api_max_retries=api_max_retries,
             api_retry_base_seconds=float(os.getenv("API_RETRY_BASE_SECONDS", "2.0")),
             api_retry_max_wait_seconds=float(os.getenv("API_RETRY_MAX_WAIT_SECONDS", "30.0")),
+            auto_tile_windows=auto_tile_windows,
+            menu_bar_reserve_px=int(os.getenv("MENU_BAR_RESERVE_PX", "28")),
+            dock_reserve_px=int(os.getenv("DOCK_RESERVE_PX", "84")),
+            window_gap_px=int(os.getenv("WINDOW_GAP_PX", "8")),
             wake_word=os.getenv("WAKE_WORD", "aura").strip().lower(),
             quit_phrase=os.getenv("QUIT_PHRASE", "quit aura").strip().lower(),
             wake_chunk_seconds=float(os.getenv("WAKE_CHUNK_SECONDS", "3.0")),
