@@ -66,6 +66,32 @@ def _print_summary(summary: RunSummary) -> None:
     print(f"Tracks          : {len(summary.tracks) or 1}")
     print(f"Completed steps : {len(summary.completed_steps)}")
     print(f"Total executions: {len(summary.attempts)}")
+    if summary.timing:
+        t = summary.timing
+        mode = t.get("mode", "unknown")
+        model = t.get("model", "")
+        total_s = t.get("total_elapsed_seconds")
+        print(f"Mode / Model    : {mode} ({model})")
+        if total_s is not None:
+            print(f"Total elapsed   : {total_s:.2f}s")
+        if "avg_model_latency_seconds" in t and t.get("actions_executed", 0) > 0:
+            print(
+                f"Model latency   : avg={t['avg_model_latency_seconds']:.2f}s "
+                f"(min={t.get('min_model_latency_seconds', 0.0):.2f}s, "
+                f"max={t.get('max_model_latency_seconds', 0.0):.2f}s)"
+            )
+        if t.get("connect_seconds"):
+            print(f"Connect time    : {t['connect_seconds']:.2f}s")
+        per_task = t.get("per_task") or []
+        if per_task:
+            print("Per-task times  :")
+            for item in per_task:
+                el = item.get("elapsed_s")
+                el_str = f"{el:.2f}s" if el is not None else "n/a"
+                print(
+                    f"  - {item.get('task')}: {item.get('name')} -> {el_str} "
+                    f"({item.get('steps', 0)} step(s))"
+                )
     print(f"Message         : {summary.final_message}")
     if summary.run_dir:
         print(f"Artifacts saved to: {summary.run_dir}")
@@ -74,7 +100,7 @@ def _print_summary(summary: RunSummary) -> None:
 def run_voice_session(
     config: AuraConfig,
     brain: AuraBrain,
-    runner: ParallelExecutor,
+    runner: object,
     *,
     initial_command: str | None = None,
     record_initial_fn: Callable[[], tuple[bytes, str]] | None = None,

@@ -146,6 +146,7 @@ class ParallelExecutor:
         run_dir: Path | None,
         decomposition_path: str | None,
     ) -> RunSummary:
+        seq_start = time.monotonic()
         total = len(tracks)
         print(f"[sequential] Planned {total} sequential task(s) (one app/window at a time):")
         for idx, track in enumerate(tracks, start=1):
@@ -177,6 +178,7 @@ class ParallelExecutor:
             print(f"\n[sequential] === Task {idx}/{total}: {track.track_id} ({track.name}) ===")
             print(f"[sequential] Goal: {track.goal}")
 
+            t_task = time.monotonic()
             prefix = f"[task {idx}/{total} | {track.name}]" if total > 1 else ""
             res = self._run_track(
                 track,
@@ -188,13 +190,14 @@ class ParallelExecutor:
                 label_prefix=prefix,
                 use_track_subdir=total > 1,
             )
+            res = res.model_copy(update={"elapsed_seconds": round(time.monotonic() - t_task, 2)})
             ordered_tracks.append(res)
             all_completed.extend(res.completed_steps)
             all_attempts.extend(res.attempts)
 
             print(
                 f"[sequential] Finished task {idx}/{total}: {res.track_id} ({res.name}) "
-                f"success={res.success}: {res.final_message}"
+                f"in {res.elapsed_seconds:.2f}s success={res.success}: {res.final_message}"
             )
 
             # Minimize/hide this task's app window(s) before opening the next app
@@ -220,6 +223,24 @@ class ParallelExecutor:
             print("\n[window] All tasks completed! Restoring and arranging all windows for final review...")
             self.restore_and_tile_fn(touched_apps, "final overview of all completed tasks")
 
+        total_elapsed = round(time.monotonic() - seq_start, 2)
+        timing = {
+            "mode": "sequential",
+            "model": self.config.vision_model,
+            "total_elapsed_seconds": total_elapsed,
+            "actions_executed": len(all_completed),
+            "tasks_completed": succeeded_count,
+            "per_task": [
+                {
+                    "task": ts.track_id,
+                    "name": ts.name,
+                    "elapsed_s": ts.elapsed_seconds,
+                    "steps": len(ts.completed_steps),
+                }
+                for ts in ordered_tracks
+            ],
+        }
+
         if all_ok:
             final_message = (
                 f"Successfully completed all {total}/{total} sequential task(s) "
@@ -242,6 +263,7 @@ class ParallelExecutor:
             attempts=all_attempts,
             tracks=ordered_tracks,
             decomposition_file=decomposition_path,
+            timing=timing,
             final_message=final_message,
             run_dir=str(run_dir) if run_dir is not None else None,
         )
