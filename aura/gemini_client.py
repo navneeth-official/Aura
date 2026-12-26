@@ -15,6 +15,7 @@ from aura.schemas import (
     ActionPlan,
     ActionType,
     FailureContext,
+    GoalCheckResult,
     ValidationResult,
 )
 from aura.screen import Screenshot
@@ -39,6 +40,10 @@ Rules:
   - "Open Chrome from the dock and click the Navneet Krishnan profile" MUST be planned as 2 steps:
     1) action="click" on the Chrome dock icon (normalized x, y, needs_fresh_screen=false)
     2) action="click" on the Navneet Krishnan profile (x=null, y=null, needs_fresh_screen=true) — because the profile picker is not visible yet!
+  - "Open video X from Downloads, then click the Music app from the Dock and play the first album" MUST be planned as ALL 3+ steps (never stop after just step 1!):
+    1) action="double_click" on video X (normalized x, y, needs_fresh_screen=false)
+    2) action="click" on the Music app icon in the Dock (x, y if visible now, or null with needs_fresh_screen=true if covered/obscured)
+    3) action="click" on play / first album inside Music (x=null, y=null, needs_fresh_screen=true)
 - Supported action types: move, click, double_click, right_click, type, press, hotkey, scroll, wait, done, cannot_complete.
 - Always emit a `click` step before a `type` step when the target input field is not already focused.
 - Use normalized coordinates in the 0..1000 range for x and y:
@@ -48,7 +53,7 @@ Rules:
 - When the user mentions an exclusion (e.g. "in the chat section, not search bar"), carefully pick the correct target and double-check you are NOT targeting the excluded element.
 - If the screenshot ALREADY satisfies the entire user request, return a single step with action="done".
 - If the request cannot be completed even after performing visible actions on this screen, return a single step with action="cannot_complete" and explain why in reasoning.
-- When replanning (either after a failure OR after a screen transition): DO NOT repeat subtasks already listed under completed steps (unless focus/state was lost and must be re-acquired). Output the remaining subtasks using the current screenshot to fill in exact x, y coordinates.
+- When replanning (either after a failure, after a screen transition, or when remaining_work is provided): DO NOT repeat subtasks already listed under completed steps (unless focus/state was lost and must be re-acquired). Output ALL remaining subtasks using the current screenshot to fill in exact x, y coordinates for anything visible now and needs_fresh_screen=true for anything not visible yet.
 """
 
 VALIDATOR_SYSTEM_PROMPT = """You are Aura's post-action visual verifier.
@@ -71,6 +76,19 @@ Rules:
 - For click, double_click, right_click, type, press, hotkey, and scroll actions: if BEFORE and AFTER are pixel-identical or show no visible change in the target app (ignoring terminal logs and bare hover tooltips), you MUST set success=false.
 - Never invent or hallucinate state changes that are not visible in the AFTER screenshot.
 - When success=false, give a short, concrete `suggestion` for replanning from this failed subtask (e.g. "Click slightly lower inside the message box before typing", "Use double_click instead of click", "Dock tooltip appeared but app did not open; click the center of the icon again or double-click", "Text did not appear; refocus the input field and type again").
+"""
+
+GOAL_CHECK_SYSTEM_PROMPT = """You are Aura's end-of-round overall goal auditor.
+You are given:
+1. The user's FULL original voice command (which may ask for multiple actions across one or more apps).
+2. The list of subtasks completed and verified so far.
+3. The CURRENT screenshot after the latest subtask finished.
+
+Your job is STRICT:
+- Set complete=true ONLY if EVERY SINGLE clause/action requested in the user's original command has been completed.
+- If ANY part of the user's request has NOT been executed yet (for example, the user asked to open a video AND open the Music app AND play the first album, and only the video was opened), set complete=false and list every unfinished part in `remaining_work`.
+- Do NOT mark complete=true just because the last planned subtask succeeded.
+- Ignore Aura's own Terminal log window when inspecting the screenshot.
 """
 
 _MIME_TO_SUFFIX = {
@@ -100,6 +118,7 @@ class AuraBrain(Protocol):
         round_number: int = 1,
         completed_steps: list[ActionCommand] | None = None,
         failure_context: FailureContext | None = None,
+        remaining_work: str | None = None,
     ) -> ActionPlan: ...
 
     def validate_action(
@@ -112,6 +131,13 @@ class AuraBrain(Protocol):
         step_number: int = 1,
         total_steps: int = 1,
     ) -> ValidationResult: ...
+
+    def check_goal_complete(
+        self,
+        screenshot: Screenshot,
+        command: str,
+        completed_steps: list[ActionCommand],
+    ) -> GoalCheckResult: ...
 
 
 class GeminiClient:
@@ -220,6 +246,7 @@ class GeminiClient:
         round_number: int = 1,
         completed_steps: list[ActionCommand] | None = None,
         failure_context: FailureContext | None = None,
+        remaining_work: str | None = None,
     ) -> ActionPlan:
         """Ask Gemini to produce an ordered multi-subtask ActionPlan JSON for the current screenshot."""
         from google.genai import types
@@ -239,6 +266,11 @@ class GeminiClient:
                 indent=2,
             )
             prompt_parts.append(f"Completed & verified subtasks so far:\n{completed_json}")
+
+        if remaining_work:
+            prompt_parts.append(
+                f"Unfinished work still required to satisfy the user's original command:\n{remaining_work}"
+            )
 
         if failure_context is not None:
             failed_json = failure_context.failed_step.model_dump_json(indent=2, exclude_none=True)
@@ -308,6 +340,35 @@ class GeminiClient:
         )
         return self._parse_structured(response.text, ValidationResult)
 
+    def check_goal_complete(
+        self,
+        screenshot: Screenshot,
+        command: str,
+        completed_steps: list[ActionCommand],
+    ) -> GoalCheckResult:
+        """Audit whether EVERY part of the user's original command is now finished."""
+        from google.genai import types
+
+        completed_json = json.dumps(
+            [step.model_dump(mode="json", exclude_none=True) for step in completed_steps],
+            indent=2,
+        )
+        response = self._vision_client.models.generate_content(
+            model=self.config.validation_model,
+            contents=[
+                f"FULL original user command: {command}",
+                f"Completed & verified subtasks so far:\n{completed_json}",
+                "CURRENT screenshot:",
+                types.Part.from_bytes(data=screenshot.png_bytes, mime_type=screenshot.mime_type),
+            ],
+            config=self._build_json_config(
+                self.config.validation_model,
+                GoalCheckResult,
+                GOAL_CHECK_SYSTEM_PROMPT,
+            ),
+        )
+        return self._parse_structured(response.text, GoalCheckResult)
+
 
 class MockGeminiClient:
     """Deterministic fake client for testing multi-subtask execution & replanning without API keys."""
@@ -327,6 +388,7 @@ class MockGeminiClient:
         round_number: int = 1,
         completed_steps: list[ActionCommand] | None = None,
         failure_context: FailureContext | None = None,
+        remaining_work: str | None = None,  # noqa: ARG002
     ) -> ActionPlan:
         if round_number == 1 or not completed_steps:
             return ActionPlan(
@@ -384,4 +446,23 @@ class MockGeminiClient:
         return ValidationResult(
             success=True,
             reason=f"Mock validation confirmed subtask '{action.action.value}' succeeded.",
+        )
+
+    def check_goal_complete(
+        self,
+        screenshot: Screenshot,  # noqa: ARG002
+        command: str,  # noqa: ARG002
+        completed_steps: list[ActionCommand],
+    ) -> GoalCheckResult:
+        has_click = any(s.action == ActionType.CLICK for s in completed_steps)
+        has_type = any(s.action == ActionType.TYPE for s in completed_steps)
+        if has_click and has_type:
+            return GoalCheckResult(
+                complete=True,
+                reason="Mock goal check confirmed both click and type subtasks finished.",
+            )
+        return GoalCheckResult(
+            complete=False,
+            reason="Mock goal check found remaining subtasks.",
+            remaining_work="Finish typing 'Navneet Krishnan'.",
         )

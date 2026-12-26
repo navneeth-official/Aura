@@ -16,6 +16,7 @@ Every run saves transparent artifacts under `runs/<timestamp>/`:
 - `round_<r>_step_<s>_action.json`
 - `round_<r>_step_<s>_after.png`
 - `round_<r>_step_<s>_validation.json`
+- `round_<r>_goal_check.json`
 - `run_summary.json`
 
 ## Project Layout

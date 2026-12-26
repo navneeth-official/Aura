@@ -82,6 +82,7 @@ class AuraAgent:
         completed_steps: list[ActionCommand] = []
         plan_files: list[str] = []
         failure_context: FailureContext | None = None
+        remaining_work: str | None = None
         global_attempt = 0
         success = False
         final_message = ""
@@ -107,6 +108,7 @@ class AuraAgent:
                 round_number=round_num,
                 completed_steps=completed_steps or None,
                 failure_context=failure_context,
+                remaining_work=remaining_work,
             )
 
             plan_path = self._save_text(
@@ -286,11 +288,33 @@ class AuraAgent:
                 break
 
             if not round_failed and not needs_reground:
-                success = True
-                final_message = (
-                    f"Completed all {len(completed_steps)} subtask(s) in {round_num} planning round(s)."
+                print("\n[iv] Auditing overall goal completion against full user command...")
+                goal_check = self.brain.check_goal_complete(
+                    last_after_shot,
+                    command,
+                    completed_steps,
                 )
-                break
+                self._save_text(
+                    run_dir,
+                    f"round_{round_num}_goal_check.json",
+                    goal_check.model_dump_json(indent=2) + "\n",
+                )
+                print(f"[iv] Overall goal complete={goal_check.complete}: {goal_check.reason}")
+
+                if goal_check.complete:
+                    success = True
+                    final_message = (
+                        f"Completed all {len(completed_steps)} subtask(s) in {round_num} planning round(s)."
+                    )
+                    break
+
+                remaining_work = goal_check.remaining_work or goal_check.reason
+                failure_context = None
+                print(f"[ii] Remaining work detected: {remaining_work}")
+                print("[ii] Continuing to next planning round...")
+                final_message = (
+                    f"Stopped after max planning rounds ({max_rounds}). Remaining work: {remaining_work}"
+                )
 
         summary = RunSummary(
             transcript=command,

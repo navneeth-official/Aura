@@ -126,6 +126,21 @@ class ValidationResult(BaseModel):
     )
 
 
+class GoalCheckResult(BaseModel):
+    """Overall completion check run after all steps in a planning round succeed."""
+
+    complete: bool = Field(
+        description="True ONLY if EVERY part of the user's original command has been completed."
+    )
+    reason: str = Field(
+        description="Brief factual explanation comparing the original command against completed steps and the current screenshot."
+    )
+    remaining_work: Optional[str] = Field(
+        default=None,
+        description="If complete is False, concisely describe every subtask still left to execute.",
+    )
+
+
 class FailureContext(BaseModel):
     """Context passed to the planner when replanning remaining subtasks after a step fails."""
 

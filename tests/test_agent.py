@@ -12,17 +12,25 @@ from aura.schemas import (
     ActionPlan,
     ActionType,
     FailureContext,
+    GoalCheckResult,
     ValidationResult,
 )
 from aura.screen import make_placeholder_screenshot
 
 
 class ScriptedMultiStepBrain:
-    def __init__(self, plans: list[ActionPlan], validations: list[ValidationResult]) -> None:
+    def __init__(
+        self,
+        plans: list[ActionPlan],
+        validations: list[ValidationResult],
+        goal_checks: list[GoalCheckResult] | None = None,
+    ) -> None:
         self.plans = plans
         self.validations = validations
+        self.goal_checks = goal_checks
         self.plan_calls: list[dict] = []
         self.validate_calls: list[dict] = []
+        self.goal_check_calls = 0
 
     def transcribe_audio(self, audio_bytes: bytes, mime_type: str = "audio/wav") -> str:
         return "Click the chat box and type Navneet Krishnan"
@@ -35,6 +43,7 @@ class ScriptedMultiStepBrain:
         round_number: int = 1,
         completed_steps: list[ActionCommand] | None = None,
         failure_context: FailureContext | None = None,
+        remaining_work: str | None = None,
     ) -> ActionPlan:
         self.plan_calls.append(
             {
@@ -42,6 +51,7 @@ class ScriptedMultiStepBrain:
                 "command": command,
                 "completed_steps": list(completed_steps) if completed_steps else [],
                 "failure_context": failure_context,
+                "remaining_work": remaining_work,
             }
         )
         return self.plans[round_number - 1]
@@ -65,6 +75,18 @@ class ScriptedMultiStepBrain:
             }
         )
         return self.validations[idx]
+
+    def check_goal_complete(
+        self,
+        screenshot,
+        command: str,
+        completed_steps: list[ActionCommand],
+    ) -> GoalCheckResult:
+        if self.goal_checks is None:
+            return GoalCheckResult(complete=True, reason="Scripted default: complete")
+        res = self.goal_checks[self.goal_check_calls]
+        self.goal_check_calls += 1
+        return res
 
 
 def _make_config(tmp_path: Path, max_retries: int = 3) -> AuraConfig:
@@ -314,4 +336,70 @@ def test_agent_regrounds_for_needs_fresh_screen_without_counting_failure(tmp_pat
     # Even with max_retries=1, the screen transition reground succeeded without counting as a failure
     assert brain.plan_calls[1]["failure_context"] is None
     assert brain.plan_calls[1]["completed_steps"] == [open_chrome]
+
+
+def test_agent_continues_when_goal_check_finds_remaining_work(tmp_path: Path):
+    cfg = _make_config(tmp_path, max_retries=1)
+    open_video = ActionCommand(
+        action=ActionType.DOUBLE_CLICK,
+        x=300,
+        y=483,
+        target_description="Cosmic Samson movie",
+        reasoning="Open video",
+    )
+    open_music = ActionCommand(
+        action=ActionType.CLICK,
+        x=700,
+        y=950,
+        target_description="Music app dock icon",
+        reasoning="Open Music app",
+    )
+    play_album = ActionCommand(
+        action=ActionType.CLICK,
+        x=250,
+        y=300,
+        target_description="First album play button",
+        reasoning="Play first album",
+    )
+    brain = ScriptedMultiStepBrain(
+        plans=[
+            # Round 1 under-plans only step 1
+            ActionPlan(overall_goal="Open video, open Music, play album", steps=[open_video]),
+            # Round 2 finishes remaining steps after goal check catches them
+            ActionPlan(overall_goal="Open Music and play first album", steps=[open_music, play_album]),
+        ],
+        validations=[
+            ValidationResult(success=True, reason="Elmedia opened video"),
+            ValidationResult(success=True, reason="Music app opened"),
+            ValidationResult(success=True, reason="First album playing"),
+        ],
+        goal_checks=[
+            GoalCheckResult(
+                complete=False,
+                reason="Only the video was opened.",
+                remaining_work="Click the Music app from the Dock and play the first album.",
+            ),
+            GoalCheckResult(
+                complete=True,
+                reason="Video opened, Music opened, and first album is playing.",
+            ),
+        ],
+    )
+    agent = AuraAgent(
+        config=cfg,
+        brain=brain,
+        executor=ActionExecutor(dry_run=True, fallback_screen_size=(1920, 1080)),
+        screenshot_fn=lambda: make_placeholder_screenshot(200, 120),
+        sleep_fn=lambda _: None,
+    )
+
+    summary = agent.run("Open Cosmic Samson video, then click Music app from Dock and play first album")
+    assert summary.success is True
+    assert summary.completed_steps == [open_video, open_music, play_album]
+    assert brain.goal_check_calls == 2
+    assert "Music app" in brain.plan_calls[1]["remaining_work"]
+    assert brain.plan_calls[1]["completed_steps"] == [open_video]
+    assert (Path(summary.run_dir) / "round_1_goal_check.json").is_file()
+    assert (Path(summary.run_dir) / "round_2_goal_check.json").is_file()
+
 
