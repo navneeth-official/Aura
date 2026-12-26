@@ -10,7 +10,6 @@ from aura.audio import load_audio_file, record_audio
 from aura.config import AuraConfig
 from aura.executor import ActionExecutor
 from aura.gemini_client import GeminiClient, MockGeminiClient
-from aura.live_runner import LiveRunner
 from aura.parallel_executor import ParallelExecutor
 from aura.screen import capture_screenshot, make_placeholder_screenshot
 from aura.session import _print_summary, run_voice_session
@@ -20,9 +19,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aura",
         description=(
-            "Aura — voice-to-desktop agent powered by Google AI Studio. "
-            "Defaults to Gemini Live API (gemini-live-1 WebSocket) for low-latency execution; "
-            "use --mode sequential (or EXECUTION_MODE=sequential in .env) to revert anytime."
+            "Aura — sequential voice-to-desktop agent powered by Google AI Studio. "
+            "Completes one task/app at a time in full view, minimizes it, and tiles all windows at the end. "
+            "In default mic mode, stays running until you say 'Quit Aura' and wakes on 'Aura'."
         ),
     )
     input_group = parser.add_mutually_exclusive_group()
@@ -40,12 +39,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--record",
         action="store_true",
         help="Run in continuous microphone session mode (default when neither --audio nor --text is set).",
-    )
-    parser.add_argument(
-        "--mode",
-        choices=("live", "sequential", "parallel"),
-        default=None,
-        help="Execution engine: 'live' (default Gemini Live API), 'sequential' (REST screenshot loop), or 'parallel'.",
     )
     parser.add_argument(
         "--once",
@@ -72,7 +65,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mock",
         action="store_true",
-        help="Run the full pipeline offline using mock responses and synthetic screenshots.",
+        help="Run the full pipeline offline using mock Gemini responses and synthetic screenshots.",
     )
     parser.add_argument(
         "--mock-retry",
@@ -104,7 +97,6 @@ def main(argv: list[str] | None = None) -> int:
         config = AuraConfig.from_env(
             require_api_key=not use_mock,
             max_retries=args.max_retries,
-            execution_mode=args.mode,
             dry_run=dry_run,
             save_artifacts=not args.no_save,
             runs_dir=args.runs_dir,
@@ -113,20 +105,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
 
-    if config.execution_mode == "live":
+    if config.execution_mode == "sequential":
         print(
-            f"[config] Mode: live ({config.live_model}, thinking={config.live_thinking_level}; "
-            "pass --mode sequential or set EXECUTION_MODE=sequential in .env to revert)."
-        )
-    elif config.execution_mode == "sequential":
-        print(
-            "[config] Mode: sequential (REST screenshot loop; one task & full window at a time; "
+            "[config] Mode: sequential (one task & full window at a time; "
             "minimizes between tasks; tiles all windows at the end)."
         )
     else:
         print("[config] Mode: parallel (concurrent planning across tracks).")
 
-    if config.max_retries > 0 and config.execution_mode != "live":
+    if config.max_retries > 0:
         print(
             f"[config] Note: MAX_RETRIES={config.max_retries} (set MAX_RETRIES=0 in .env "
             "to keep retrying until every subtask completes)."
@@ -140,26 +127,12 @@ def main(argv: list[str] | None = None) -> int:
         screenshot_fn = capture_screenshot
 
     executor = ActionExecutor(dry_run=config.dry_run, move_duration=config.mouse_move_duration)
-    if config.execution_mode == "live" and not use_mock:
-        runner: object = LiveRunner(
-            config=config,
-            brain=brain,
-            executor=executor,
-            screenshot_fn=screenshot_fn,
-        )
-    else:
-        mock_config = config
-        if config.execution_mode == "live" and use_mock:
-            from dataclasses import replace
-
-            print("[config] Using offline mock sequential pipeline for --mock.")
-            mock_config = replace(config, execution_mode="sequential")
-        runner = ParallelExecutor(
-            config=mock_config,
-            brain=brain,
-            executor=executor,
-            screenshot_fn=screenshot_fn,
-        )
+    runner = ParallelExecutor(
+        config=config,
+        brain=brain,
+        executor=executor,
+        screenshot_fn=screenshot_fn,
+    )
 
     try:
         # Single-shot modes: --text, --audio, --mock/--mock-retry, or explicit --once

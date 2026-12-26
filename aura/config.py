@@ -24,16 +24,10 @@ class AuraConfig:
     runs_dir: Path = Path("runs")
     dry_run: bool = False
     save_artifacts: bool = True
-    # Execution mode: 'live' (default Gemini Live API WebSocket mode),
-    # 'sequential' (REST screenshot loop — 1-line revert option), or 'parallel'.
-    execution_mode: str = "live"
+    # Execution mode: 'sequential' runs one task & one full-size window at a time,
+    # minimizes after each task, and tiles all windows only after every task completes.
+    execution_mode: str = "sequential"
     max_ambiguity_retries: int = 3
-    # Gemini Live API settings (used when execution_mode == 'live')
-    live_model: str = "gemini-live-1"
-    live_thinking_level: str = "MINIMAL"
-    live_jpeg_quality: int = 78
-    live_max_width: int = 1440
-    live_max_actions: int = 120
     # Resilient API retry settings (api_max_retries=0 means retry indefinitely on 503/429/transient errors)
     api_max_retries: int = 0
     api_retry_base_seconds: float = 2.0
@@ -61,7 +55,6 @@ class AuraConfig:
         env_file: str | Path | None = None,
         require_api_key: bool = True,
         max_retries: int | None = None,
-        execution_mode: str | None = None,
         dry_run: bool = False,
         save_artifacts: bool = True,
         runs_dir: Path | None = None,
@@ -86,21 +79,11 @@ class AuraConfig:
         if retries < 0:
             raise ValueError("max_retries must be >= 0 (0 = retry indefinitely)")
 
-        mode = (execution_mode or os.getenv("EXECUTION_MODE", "live")).strip().lower()
-        if mode not in ("live", "sequential", "parallel"):
-            raise ValueError(f"Invalid EXECUTION_MODE '{mode}'. Use 'live', 'sequential', or 'parallel'.")
+        execution_mode = os.getenv("EXECUTION_MODE", "sequential").strip().lower()
+        if execution_mode not in ("sequential", "parallel"):
+            raise ValueError(f"Invalid EXECUTION_MODE '{execution_mode}'. Use 'sequential' or 'parallel'.")
 
         max_ambiguity_retries = max(0, int(os.getenv("MAX_AMBIGUITY_RETRIES", "3")))
-
-        live_model = os.getenv("LIVE_MODEL", "gemini-live-1").strip() or "gemini-live-1"
-        live_thinking_level = os.getenv("LIVE_THINKING_LEVEL", "MINIMAL").strip().upper() or "MINIMAL"
-        if live_thinking_level not in ("MINIMAL", "LOW", "MEDIUM", "HIGH"):
-            raise ValueError(
-                f"Invalid LIVE_THINKING_LEVEL '{live_thinking_level}'. Use MINIMAL, LOW, MEDIUM, or HIGH."
-            )
-        live_jpeg_quality = max(30, min(95, int(os.getenv("LIVE_JPEG_QUALITY", "78"))))
-        live_max_width = max(320, int(os.getenv("LIVE_MAX_WIDTH", "1440")))
-        live_max_actions = max(5, int(os.getenv("LIVE_MAX_ACTIONS", "120")))
 
         api_max_retries = int(os.getenv("API_MAX_RETRIES", "0"))
         if api_max_retries < 0:
@@ -126,13 +109,8 @@ class AuraConfig:
             runs_dir=runs_dir or Path(os.getenv("RUNS_DIR", "runs")),
             dry_run=dry_run,
             save_artifacts=save_artifacts,
-            execution_mode=mode,
+            execution_mode=execution_mode,
             max_ambiguity_retries=max_ambiguity_retries,
-            live_model=live_model,
-            live_thinking_level=live_thinking_level,
-            live_jpeg_quality=live_jpeg_quality,
-            live_max_width=live_max_width,
-            live_max_actions=live_max_actions,
             api_max_retries=api_max_retries,
             api_retry_base_seconds=float(os.getenv("API_RETRY_BASE_SECONDS", "2.0")),
             api_retry_max_wait_seconds=float(os.getenv("API_RETRY_MAX_WAIT_SECONDS", "30.0")),

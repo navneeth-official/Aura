@@ -253,7 +253,7 @@ class TaskDecomposition(BaseModel):
 
 
 class TrackSummary(BaseModel):
-    """Execution summary for a single track within a run."""
+    """Execution summary for a single track within a parallel run."""
 
     track_id: str
     name: str
@@ -261,7 +261,6 @@ class TrackSummary(BaseModel):
     success: bool
     completed_steps: list[ActionCommand] = Field(default_factory=list)
     attempts: list[AttemptRecord] = Field(default_factory=list)
-    elapsed_seconds: Optional[float] = None
     final_message: str
     run_dir: Optional[str] = None
 
@@ -277,7 +276,6 @@ class RunSummary(BaseModel):
     tracks: list[TrackSummary] = Field(default_factory=list)
     decomposition_file: Optional[str] = None
     global_goal_check_file: Optional[str] = None
-    timing: Optional[dict] = None
     final_message: str
     run_dir: Optional[str] = None
 

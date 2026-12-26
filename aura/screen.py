@@ -23,29 +23,6 @@ class Screenshot:
         return target
 
 
-def screenshot_to_jpeg(
-    shot: Screenshot,
-    *,
-    max_width: int = 1440,
-    quality: int = 78,
-) -> bytes:
-    """Convert a Screenshot to a compact RGB JPEG (downscaling HiDPI/Retina captures).
-
-    Normalized 0..1000 coordinates stay identical regardless of downscaling, while
-    payload size drops ~8-15x compared to raw Retina PNGs for low-latency Live streaming.
-    """
-    from PIL import Image
-
-    img = Image.open(io.BytesIO(shot.png_bytes)).convert("RGB")
-    if max_width > 0 and img.width > max_width:
-        scale = max_width / img.width
-        new_size = (max_width, max(1, round(img.height * scale)))
-        img = img.resize(new_size, Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=max(30, min(95, quality)), optimize=True)
-    return buf.getvalue()
-
-
 def capture_screenshot(monitor_index: int = 1) -> Screenshot:
     """Capture the active monitor screenshot as PNG bytes.
 
