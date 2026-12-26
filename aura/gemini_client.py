@@ -1,7 +1,8 @@
-"""Google AI Studio (Gemini API) wrapper for transcription, planning, and validation."""
+"""Google AI Studio (Gemini API) wrapper for transcription, multi-step planning, and validation."""
 
 from __future__ import annotations
 
+import json
 import tempfile
 from pathlib import Path
 from typing import Protocol, Type, TypeVar
@@ -9,45 +10,67 @@ from typing import Protocol, Type, TypeVar
 from pydantic import BaseModel
 
 from aura.config import AuraConfig
-from aura.schemas import ActionCommand, ActionType, ValidationResult
+from aura.schemas import (
+    ActionCommand,
+    ActionPlan,
+    ActionType,
+    FailureContext,
+    ValidationResult,
+)
 from aura.screen import Screenshot
 
 T = TypeVar("T", bound=BaseModel)
 
-PLANNER_SYSTEM_PROMPT = """You are Aura, a precise single-screen desktop automation planner.
+PLANNER_SYSTEM_PROMPT = """You are Aura, a precise desktop automation planner.
 You are given:
 1. A screenshot of the user's current screen.
-2. A single, simple voice command transcribed to text.
-3. Optional feedback if a previous attempt did not pass visual validation.
+2. A voice command transcribed to text (which may contain ONE or MANY subtasks).
+3. Optional history of already completed subtasks and failure details if replanning after a failed step.
 
-Your job is to output ONE structured JSON action command that directly executes the user's request on the current screen.
+Your job is to decompose the user's request (or the remaining unfinished part of it) into an ordered JSON `ActionPlan` containing a `steps` list of atomic UI subtasks.
 
 Rules:
+- There is NO maximum number of subtasks. Include EVERY action required to finish the entire user request in order.
+- Never collapse a multi-step action into only the first step. For example:
+  - "Write Navneet Krishnan in the chat section, not search bar" MUST be planned as:
+    1) action="click" on the chat message input box (normalized x, y)
+    2) action="type" with text="Navneet Krishnan" (x=null, y=null)
+  - "Click search, type cats, press enter, and scroll down" MUST be planned as 4 steps: click, type, press("enter"), scroll.
+  - "Open Chrome from the dock and click the Navneet Krishnan profile" MUST be planned as 2 steps:
+    1) action="click" on the Chrome dock icon (normalized x, y, needs_fresh_screen=false)
+    2) action="click" on the Navneet Krishnan profile (x=null, y=null, needs_fresh_screen=true) — because the profile picker is not visible yet!
+- Supported action types: move, click, double_click, right_click, type, press, hotkey, scroll, wait, done, cannot_complete.
+- Always emit a `click` step before a `type` step when the target input field is not already focused.
 - Use normalized coordinates in the 0..1000 range for x and y:
   - x = 0 is the left edge, x = 1000 is the right edge.
   - y = 0 is the top edge, y = 1000 is the bottom edge.
-- Target the visual center of the clickable button, icon, link, tab, or input field.
-- Pick the simplest single action: move, click, double_click, right_click, type, press, hotkey, scroll, or wait.
-- If the screenshot ALREADY clearly satisfies the user's request, return action="done".
-- If the requested item is completely absent or cannot be acted on from this screen alone, return action="cannot_complete" and explain why in reasoning.
-- If previous attempt feedback is provided, adjust your target coordinates or action type accordingly instead of blindly repeating a failed action.
+- Target the visual center of the UI element on the current screen. For non-pointer actions (type, press, hotkey, wait) OR pointer actions with needs_fresh_screen=true, leave x and y as null.
+- When the user mentions an exclusion (e.g. "in the chat section, not search bar"), carefully pick the correct target and double-check you are NOT targeting the excluded element.
+- If the screenshot ALREADY satisfies the entire user request, return a single step with action="done".
+- If the request cannot be completed even after performing visible actions on this screen, return a single step with action="cannot_complete" and explain why in reasoning.
+- When replanning (either after a failure OR after a screen transition): DO NOT repeat subtasks already listed under completed steps (unless focus/state was lost and must be re-acquired). Output the remaining subtasks using the current screenshot to fill in exact x, y coordinates.
 """
 
 VALIDATOR_SYSTEM_PROMPT = """You are Aura's post-action visual verifier.
 You are given:
-1. The user's original command.
-2. The JSON action that was executed.
-3. The BEFORE screenshot (prior to the action).
-4. The AFTER screenshot (captured shortly after the action).
+1. The user's overall command (for context only).
+2. The SINGLE current subtask JSON that was just executed (and its step number).
+3. A pixel-diff check note comparing BEFORE and AFTER screenshots.
+4. The BEFORE screenshot (prior to THIS subtask).
+5. The AFTER screenshot (captured shortly after THIS subtask).
 
-Decide whether the user's requested action succeeded by comparing the BEFORE and AFTER screenshots.
+Decide whether THIS SPECIFIC SUBTASK succeeded by comparing the BEFORE and AFTER screenshots.
 
 Rules:
-- Set success=true ONLY when there is clear visual evidence of change or fulfillment comparing BEFORE and AFTER (for example: menu opened, button highlighted/toggled, app/window focused, label changed, input filled, page scrolled).
-- For click, double_click, right_click, type, press, hotkey, and scroll actions: if BEFORE and AFTER are pixel-identical or show no visible change, you MUST set success=false (do NOT assume the action worked just because the target exists).
+- Judge ONLY the current subtask (do not mark a click step false just because a later type step hasn't run yet, and do not mark a type step true just because the field was clicked/focused).
+- CRITICAL: IGNORE any changes in a Terminal, console, or command-prompt window displaying Aura's own logs (lines containing [i], [ii], [iii], [iv], "Executed ...", "Planned action ..."). Those logs are NOT evidence that the target app responded!
+- CRITICAL: A hover tooltip alone (for example, 'Google Chrome' appearing above a dock icon) does NOT prove a click opened the app! For launching an app from the dock/desktop, require the app window, profile picker, menu, or active app indicator to actually open/appear.
+- For `type` actions: set success=true ONLY if the actual requested text (`text` field) is visibly present inside the target application input field in the AFTER screenshot (not in a terminal log).
+- For `click`, `double_click`, `right_click` actions: look for concrete visual response in the target app (focus ring, blinking cursor, highlighted/active input box, opened menu/dialog, toggled state, new window/tab/navigation).
+- For `press`, `hotkey`, and `scroll` actions: look for the expected UI change (submitted message, search results, shifted scroll content, dialog opened/closed).
+- For click, double_click, right_click, type, press, hotkey, and scroll actions: if BEFORE and AFTER are pixel-identical or show no visible change in the target app (ignoring terminal logs and bare hover tooltips), you MUST set success=false.
 - Never invent or hallucinate state changes that are not visible in the AFTER screenshot.
-- Set success=false if nothing meaningfully changed, the wrong element was clicked, or the task is still incomplete.
-- When success=false, provide a concrete, short suggestion in `suggestion` explaining what the next attempt should adjust (e.g. coordinates too high, try double_click instead of click, click input box first).
+- When success=false, give a short, concrete `suggestion` for replanning from this failed subtask (e.g. "Click slightly lower inside the message box before typing", "Use double_click instead of click", "Dock tooltip appeared but app did not open; click the center of the icon again or double-click", "Text did not appear; refocus the input field and type again").
 """
 
 _MIME_TO_SUFFIX = {
@@ -69,15 +92,15 @@ class AuraBrain(Protocol):
 
     def transcribe_audio(self, audio_bytes: bytes, mime_type: str = "audio/wav") -> str: ...
 
-    def plan_action(
+    def plan_actions(
         self,
         screenshot: Screenshot,
         command: str,
         *,
-        attempt: int = 1,
-        previous_action: ActionCommand | None = None,
-        previous_validation: ValidationResult | None = None,
-    ) -> ActionCommand: ...
+        round_number: int = 1,
+        completed_steps: list[ActionCommand] | None = None,
+        failure_context: FailureContext | None = None,
+    ) -> ActionPlan: ...
 
     def validate_action(
         self,
@@ -85,6 +108,9 @@ class AuraBrain(Protocol):
         after: Screenshot,
         command: str,
         action: ActionCommand,
+        *,
+        step_number: int = 1,
+        total_steps: int = 1,
     ) -> ValidationResult: ...
 
 
@@ -186,29 +212,47 @@ class GeminiClient:
             raise RuntimeError("Transcription returned empty text.")
         return transcript
 
-    def plan_action(
+    def plan_actions(
         self,
         screenshot: Screenshot,
         command: str,
         *,
-        attempt: int = 1,
-        previous_action: ActionCommand | None = None,
-        previous_validation: ValidationResult | None = None,
-    ) -> ActionCommand:
-        """Ask Gemini to produce the execution command JSON for the current screenshot."""
+        round_number: int = 1,
+        completed_steps: list[ActionCommand] | None = None,
+        failure_context: FailureContext | None = None,
+    ) -> ActionPlan:
+        """Ask Gemini to produce an ordered multi-subtask ActionPlan JSON for the current screenshot."""
         from google.genai import types
 
         prompt_parts = [
             f"User command: {command}",
-            f"Attempt: {attempt}",
-            f"Screenshot pixel size (reference only, still output 0..1000 normalized coords): {screenshot.width}x{screenshot.height}",
+            f"Planning round: {round_number}",
+            (
+                "Screenshot pixel size (reference only; output 0..1000 normalized coords "
+                f"for pointer actions): {screenshot.width}x{screenshot.height}"
+            ),
         ]
-        if previous_action is not None:
-            prompt_parts.append(f"Previous action JSON:\n{previous_action.model_dump_json(indent=2)}")
-        if previous_validation is not None:
+
+        if completed_steps:
+            completed_json = json.dumps(
+                [step.model_dump(mode="json", exclude_none=True) for step in completed_steps],
+                indent=2,
+            )
+            prompt_parts.append(f"Completed & verified subtasks so far:\n{completed_json}")
+
+        if failure_context is not None:
+            failed_json = failure_context.failed_step.model_dump_json(indent=2, exclude_none=True)
+            remaining_json = json.dumps(
+                [s.model_dump(mode="json", exclude_none=True) for s in failure_context.remaining_steps],
+                indent=2,
+            )
             prompt_parts.append(
-                f"Previous validation failed: {previous_validation.reason}\n"
-                f"Suggestion: {previous_validation.suggestion or 'Try a more accurate target/action.'}"
+                "A previous subtask failed visual validation. Replan the remaining sequence "
+                "starting from where it failed:\n"
+                f"Failed subtask:\n{failed_json}\n"
+                f"Validation failure reason: {failure_context.validation.reason}\n"
+                f"Suggestion: {failure_context.validation.suggestion or 'Adjust target/action and continue.'}\n"
+                f"Unexecuted remaining subtasks from previous plan:\n{remaining_json}"
             )
 
         response = self._vision_client.models.generate_content(
@@ -219,11 +263,11 @@ class GeminiClient:
             ],
             config=self._build_json_config(
                 self.config.vision_model,
-                ActionCommand,
+                ActionPlan,
                 PLANNER_SYSTEM_PROMPT,
             ),
         )
-        return self._parse_structured(response.text, ActionCommand)
+        return self._parse_structured(response.text, ActionPlan)
 
     def validate_action(
         self,
@@ -231,21 +275,25 @@ class GeminiClient:
         after: Screenshot,
         command: str,
         action: ActionCommand,
+        *,
+        step_number: int = 1,
+        total_steps: int = 1,
     ) -> ValidationResult:
-        """Ask Gemini to compare before/after screenshots and verify task completion."""
+        """Ask Gemini to compare before/after screenshots and verify a single subtask succeeded."""
         from google.genai import types
 
         unchanged_note = (
             "Pixel diff check: BEFORE and AFTER screenshots are BYTE-IDENTICAL (no pixels changed)."
             if before.png_bytes == after.png_bytes
-            else "Pixel diff check: BEFORE and AFTER screenshots differ."
+            else "Pixel diff check: BEFORE and AFTER screenshots differ (remember: IGNORE any terminal log window!)."
         )
 
         response = self._vision_client.models.generate_content(
             model=self.config.validation_model,
             contents=[
-                f"User command: {command}",
-                f"Executed action JSON:\n{action.model_dump_json(indent=2)}",
+                f"Overall user command (context only): {command}",
+                f"Subtask being validated: Step {step_number} of {total_steps}",
+                f"Executed subtask JSON:\n{action.model_dump_json(indent=2, exclude_none=True)}",
                 unchanged_note,
                 "BEFORE screenshot:",
                 types.Part.from_bytes(data=before.png_bytes, mime_type=before.mime_type),
@@ -262,31 +310,57 @@ class GeminiClient:
 
 
 class MockGeminiClient:
-    """Deterministic fake client for testing the end-to-end pipeline without API keys."""
+    """Deterministic fake client for testing multi-subtask execution & replanning without API keys."""
 
     def __init__(self, *, fail_first_validation: bool = False) -> None:
         self.fail_first_validation = fail_first_validation
         self.validate_calls = 0
 
     def transcribe_audio(self, audio_bytes: bytes, mime_type: str = "audio/wav") -> str:  # noqa: ARG002
-        return "Click the center button"
+        return "Click the chat input box and type Navneet Krishnan"
 
-    def plan_action(
+    def plan_actions(
         self,
         screenshot: Screenshot,  # noqa: ARG002
         command: str,
         *,
-        attempt: int = 1,
-        previous_action: ActionCommand | None = None,  # noqa: ARG002
-        previous_validation: ValidationResult | None = None,  # noqa: ARG002
-    ) -> ActionCommand:
-        return ActionCommand(
-            action=ActionType.CLICK,
-            x=500,
-            y=500 if attempt == 1 else 510,
-            target_description="Center target button (mock)",
-            reasoning=f"Mock action for command '{command}' (attempt {attempt})",
-            confidence=0.95,
+        round_number: int = 1,
+        completed_steps: list[ActionCommand] | None = None,
+        failure_context: FailureContext | None = None,
+    ) -> ActionPlan:
+        if round_number == 1 or not completed_steps:
+            return ActionPlan(
+                overall_goal=command,
+                steps=[
+                    ActionCommand(
+                        action=ActionType.CLICK,
+                        x=500,
+                        y=500,
+                        target_description="Chat message input box (mock)",
+                        reasoning="Focus the chat input box first.",
+                        confidence=0.95,
+                    ),
+                    ActionCommand(
+                        action=ActionType.TYPE,
+                        text="Navneet Krishnan",
+                        target_description="Focused chat message input box (mock)",
+                        reasoning="Type the requested name after focusing the input box.",
+                        confidence=0.95,
+                    ),
+                ],
+            )
+        reason = failure_context.validation.reason if failure_context else "retry"
+        return ActionPlan(
+            overall_goal=f"Remaining steps after: {reason}",
+            steps=[
+                ActionCommand(
+                    action=ActionType.TYPE,
+                    text="Navneet Krishnan",
+                    target_description="Focused chat message input box (mock retry)",
+                    reasoning="Retry typing the requested name from the failed step.",
+                    confidence=0.95,
+                ),
+            ],
         )
 
     def validate_action(
@@ -294,16 +368,20 @@ class MockGeminiClient:
         before: Screenshot,  # noqa: ARG002
         after: Screenshot,  # noqa: ARG002
         command: str,  # noqa: ARG002
-        action: ActionCommand,  # noqa: ARG002
+        action: ActionCommand,
+        *,
+        step_number: int = 1,  # noqa: ARG002
+        total_steps: int = 1,  # noqa: ARG002
     ) -> ValidationResult:
         self.validate_calls += 1
-        if self.fail_first_validation and self.validate_calls == 1:
+        # Simulate failure on step 2 (the TYPE step) when fail_first_validation is enabled
+        if self.fail_first_validation and self.validate_calls == 2:
             return ValidationResult(
                 success=False,
-                reason="Mock validation simulated a missed click on attempt 1.",
-                suggestion="Shift Y slightly lower to y=510.",
+                reason="Mock validation simulated text not appearing on the first type attempt.",
+                suggestion="Re-type 'Navneet Krishnan' into the focused input field.",
             )
         return ValidationResult(
             success=True,
-            reason="Mock validation confirmed the target button responded.",
+            reason=f"Mock validation confirmed subtask '{action.action.value}' succeeded.",
         )

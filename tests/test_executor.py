@@ -168,3 +168,29 @@ def test_executor_done_and_cannot_complete_are_noops():
         )
         assert out.executed is False
     assert gui.calls == []
+
+
+def test_executor_normalizes_key_aliases():
+    gui = FakeGUI()
+    executor = ActionExecutor(gui_backend=gui)
+    executor.execute(
+        ActionCommand(
+            action=ActionType.PRESS,
+            key="Return",
+            target_description="Chat box",
+            reasoning="Send",
+        )
+    )
+    executor.execute(
+        ActionCommand(
+            action=ActionType.HOTKEY,
+            keys=["Cmd", "L"],
+            target_description="Browser",
+            reasoning="Focus URL bar",
+        )
+    )
+    assert gui.calls == [
+        ("press", "enter"),
+        ("hotkey", ("command", "l")),
+    ]
+

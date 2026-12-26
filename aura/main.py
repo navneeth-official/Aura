@@ -127,10 +127,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print("\n=== Result ===")
-    print(f"Command : {summary.transcript}")
-    print(f"Success : {summary.success}")
-    print(f"Attempts: {len(summary.attempts)}")
-    print(f"Message : {summary.final_message}")
+    print(f"Command         : {summary.transcript}")
+    print(f"Success         : {summary.success}")
+    print(f"Completed steps : {len(summary.completed_steps)}")
+    print(f"Total executions: {len(summary.attempts)}")
+    print(f"Message         : {summary.final_message}")
     if summary.run_dir:
         print(f"Artifacts saved to: {summary.run_dir}")
 

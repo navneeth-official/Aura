@@ -7,43 +7,64 @@ from aura.agent import AuraAgent
 from aura.config import AuraConfig
 from aura.executor import ActionExecutor
 from aura.gemini_client import MockGeminiClient
-from aura.schemas import ActionCommand, ActionType, ValidationResult
+from aura.schemas import (
+    ActionCommand,
+    ActionPlan,
+    ActionType,
+    FailureContext,
+    ValidationResult,
+)
 from aura.screen import make_placeholder_screenshot
 
 
-class ScriptedBrain:
-    def __init__(self, actions: list[ActionCommand], validations: list[ValidationResult]) -> None:
-        self.actions = actions
+class ScriptedMultiStepBrain:
+    def __init__(self, plans: list[ActionPlan], validations: list[ValidationResult]) -> None:
+        self.plans = plans
         self.validations = validations
         self.plan_calls: list[dict] = []
-        self.validate_calls = 0
+        self.validate_calls: list[dict] = []
 
     def transcribe_audio(self, audio_bytes: bytes, mime_type: str = "audio/wav") -> str:
-        return "Open settings"
+        return "Click the chat box and type Navneet Krishnan"
 
-    def plan_action(
+    def plan_actions(
         self,
         screenshot,
         command: str,
         *,
-        attempt: int = 1,
-        previous_action: ActionCommand | None = None,
-        previous_validation: ValidationResult | None = None,
-    ) -> ActionCommand:
+        round_number: int = 1,
+        completed_steps: list[ActionCommand] | None = None,
+        failure_context: FailureContext | None = None,
+    ) -> ActionPlan:
         self.plan_calls.append(
             {
-                "attempt": attempt,
+                "round_number": round_number,
                 "command": command,
-                "previous_action": previous_action,
-                "previous_validation": previous_validation,
+                "completed_steps": list(completed_steps) if completed_steps else [],
+                "failure_context": failure_context,
             }
         )
-        return self.actions[attempt - 1]
+        return self.plans[round_number - 1]
 
-    def validate_action(self, before, after, command: str, action: ActionCommand) -> ValidationResult:
-        res = self.validations[self.validate_calls]
-        self.validate_calls += 1
-        return res
+    def validate_action(
+        self,
+        before,
+        after,
+        command: str,
+        action: ActionCommand,
+        *,
+        step_number: int = 1,
+        total_steps: int = 1,
+    ) -> ValidationResult:
+        idx = len(self.validate_calls)
+        self.validate_calls.append(
+            {
+                "action": action,
+                "step_number": step_number,
+                "total_steps": total_steps,
+            }
+        )
+        return self.validations[idx]
 
 
 def _make_config(tmp_path: Path, max_retries: int = 3) -> AuraConfig:
@@ -59,7 +80,7 @@ def _make_config(tmp_path: Path, max_retries: int = 3) -> AuraConfig:
     )
 
 
-def test_agent_succeeds_on_first_attempt_and_writes_artifacts(tmp_path: Path):
+def test_agent_executes_all_subtasks_and_saves_artifacts(tmp_path: Path):
     cfg = _make_config(tmp_path)
     agent = AuraAgent(
         config=cfg,
@@ -71,40 +92,52 @@ def test_agent_succeeds_on_first_attempt_and_writes_artifacts(tmp_path: Path):
     summary = agent.run_from_audio(b"fake-wav", mime_type="audio/wav")
 
     assert summary.success is True
-    assert summary.transcript == "Click the center button"
-    assert len(summary.attempts) == 1
+    assert len(summary.completed_steps) == 2
+    assert [s.action for s in summary.completed_steps] == [ActionType.CLICK, ActionType.TYPE]
+    assert len(summary.attempts) == 2
     assert summary.run_dir is not None
 
     run_path = Path(summary.run_dir)
-    assert (run_path / "transcript.txt").read_text().strip() == "Click the center button"
-    assert (run_path / "attempt_1_before.png").is_file()
-    assert (run_path / "attempt_1_after.png").is_file()
-    assert (run_path / "attempt_1_action.json").is_file()
-    assert (run_path / "attempt_1_validation.json").is_file()
+    assert (run_path / "transcript.txt").is_file()
+    assert (run_path / "round_1_plan.json").is_file()
+    assert (run_path / "round_1_step_1_action.json").is_file()
+    assert (run_path / "round_1_step_1_validation.json").is_file()
+    assert (run_path / "round_1_step_2_action.json").is_file()
+    assert (run_path / "round_1_step_2_validation.json").is_file()
     assert json.loads((run_path / "run_summary.json").read_text())["success"] is True
 
 
-def test_agent_retries_with_feedback_then_succeeds(tmp_path: Path):
+def test_agent_replans_from_failed_subtask_without_repeating_completed(tmp_path: Path):
     cfg = _make_config(tmp_path, max_retries=3)
-    action1 = ActionCommand(
-        action=ActionType.CLICK,
-        x=400,
-        y=300,
-        target_description="Gear icon (slightly off)",
-        reasoning="First try",
+    step_click = ActionCommand(
+        action=ActionType.CLICK, x=600, y=900, target_description="Chat input", reasoning="Focus chat"
     )
-    action2 = ActionCommand(
-        action=ActionType.CLICK,
-        x=410,
-        y=320,
-        target_description="Gear icon (adjusted)",
-        reasoning="Adjusted per feedback",
+    step_type = ActionCommand(
+        action=ActionType.TYPE,
+        text="Navneet Krishnan",
+        target_description="Chat input",
+        reasoning="Type name",
     )
-    brain = ScriptedBrain(
-        actions=[action1, action2],
+    step_enter = ActionCommand(
+        action=ActionType.PRESS, key="enter", target_description="Chat input", reasoning="Send message"
+    )
+    step_type_retry = ActionCommand(
+        action=ActionType.TYPE,
+        text="Navneet Krishnan",
+        target_description="Chat input (retry)",
+        reasoning="Retry typing name",
+    )
+
+    brain = ScriptedMultiStepBrain(
+        plans=[
+            ActionPlan(overall_goal="Focus, type, send", steps=[step_click, step_type, step_enter]),
+            ActionPlan(overall_goal="Finish typing and send", steps=[step_type_retry, step_enter]),
+        ],
         validations=[
-            ValidationResult(success=False, reason="Missed icon", suggestion="Move down-right slightly"),
-            ValidationResult(success=True, reason="Settings dialog opened"),
+            ValidationResult(success=True, reason="Chat box focused"),
+            ValidationResult(success=False, reason="Text missing", suggestion="Type again"),
+            ValidationResult(success=True, reason="Text visible in chat box"),
+            ValidationResult(success=True, reason="Message sent"),
         ],
     )
     agent = AuraAgent(
@@ -115,22 +148,32 @@ def test_agent_retries_with_feedback_then_succeeds(tmp_path: Path):
         sleep_fn=lambda _: None,
     )
 
-    summary = agent.run("Open settings")
+    summary = agent.run("Type Navneet Krishnan in chat and send")
     assert summary.success is True
-    assert len(summary.attempts) == 2
-    assert brain.plan_calls[0]["previous_validation"] is None
-    assert brain.plan_calls[1]["previous_action"] == action1
-    assert brain.plan_calls[1]["previous_validation"].suggestion == "Move down-right slightly"
+    # Completed: click (round 1) + type_retry (round 2) + enter (round 2)
+    assert [s.action for s in summary.completed_steps] == [
+        ActionType.CLICK,
+        ActionType.TYPE,
+        ActionType.PRESS,
+    ]
+    # Round 1 stopped at step 2, so step 3 (enter) was NOT run before replanning
+    assert len(summary.attempts) == 4
+    replan_call = brain.plan_calls[1]
+    assert replan_call["completed_steps"] == [step_click]
+    assert replan_call["failure_context"].failed_step == step_type
+    assert replan_call["failure_context"].remaining_steps == [step_enter]
+    assert replan_call["failure_context"].validation.suggestion == "Type again"
 
 
-def test_agent_exhausts_max_retries(tmp_path: Path):
+def test_agent_exhausts_max_retries_on_repeated_failure(tmp_path: Path):
     cfg = _make_config(tmp_path, max_retries=2)
+    step = ActionCommand(action=ActionType.CLICK, x=100, y=100, target_description="A", reasoning="try")
     agent = AuraAgent(
         config=cfg,
-        brain=ScriptedBrain(
-            actions=[
-                ActionCommand(action=ActionType.CLICK, x=100, y=100, target_description="A", reasoning="try 1"),
-                ActionCommand(action=ActionType.CLICK, x=110, y=110, target_description="B", reasoning="try 2"),
+        brain=ScriptedMultiStepBrain(
+            plans=[
+                ActionPlan(overall_goal="Click A", steps=[step]),
+                ActionPlan(overall_goal="Retry A", steps=[step]),
             ],
             validations=[
                 ValidationResult(success=False, reason="Still closed"),
@@ -141,10 +184,32 @@ def test_agent_exhausts_max_retries(tmp_path: Path):
         screenshot_fn=lambda: make_placeholder_screenshot(200, 120),
         sleep_fn=lambda _: None,
     )
-    summary = agent.run("Open settings")
+    summary = agent.run("Click A")
     assert summary.success is False
     assert len(summary.attempts) == 2
-    assert "Failed after 2 attempt(s)" in summary.final_message
+    assert "Failed at round 2" in summary.final_message
+
+
+def test_agent_handles_many_subtasks_without_limit(tmp_path: Path):
+    cfg = _make_config(tmp_path)
+    steps = [
+        ActionCommand(action=ActionType.CLICK, x=100, y=100 + i * 20, target_description=f"Item {i}", reasoning="step")
+        for i in range(8)
+    ]
+    agent = AuraAgent(
+        config=cfg,
+        brain=ScriptedMultiStepBrain(
+            plans=[ActionPlan(overall_goal="8 sequential clicks", steps=steps)],
+            validations=[ValidationResult(success=True, reason=f"Step {i} ok") for i in range(8)],
+        ),
+        executor=ActionExecutor(dry_run=True, fallback_screen_size=(1000, 1000)),
+        screenshot_fn=lambda: make_placeholder_screenshot(200, 120),
+        sleep_fn=lambda _: None,
+    )
+    summary = agent.run("Click all 8 items in order")
+    assert summary.success is True
+    assert len(summary.completed_steps) == 8
+    assert len(summary.attempts) == 8
 
 
 def test_agent_early_exit_on_done_and_cannot_complete(tmp_path: Path):
@@ -152,8 +217,13 @@ def test_agent_early_exit_on_done_and_cannot_complete(tmp_path: Path):
 
     done_agent = AuraAgent(
         config=cfg,
-        brain=ScriptedBrain(
-            actions=[ActionCommand(action=ActionType.DONE, target_description="Screen", reasoning="Already open")],
+        brain=ScriptedMultiStepBrain(
+            plans=[
+                ActionPlan(
+                    overall_goal="Already done",
+                    steps=[ActionCommand(action=ActionType.DONE, target_description="Screen", reasoning="Already open")],
+                )
+            ],
             validations=[],
         ),
         executor=ActionExecutor(dry_run=True),
@@ -166,12 +236,17 @@ def test_agent_early_exit_on_done_and_cannot_complete(tmp_path: Path):
 
     blocked_agent = AuraAgent(
         config=cfg,
-        brain=ScriptedBrain(
-            actions=[
-                ActionCommand(
-                    action=ActionType.CANNOT_COMPLETE,
-                    target_description="Screen",
-                    reasoning="Settings icon not visible",
+        brain=ScriptedMultiStepBrain(
+            plans=[
+                ActionPlan(
+                    overall_goal="Blocked",
+                    steps=[
+                        ActionCommand(
+                            action=ActionType.CANNOT_COMPLETE,
+                            target_description="Screen",
+                            reasoning="Settings icon not visible",
+                        )
+                    ],
                 )
             ],
             validations=[],
@@ -183,3 +258,60 @@ def test_agent_early_exit_on_done_and_cannot_complete(tmp_path: Path):
     blocked_summary = blocked_agent.run("Open settings")
     assert blocked_summary.success is False
     assert "Cannot complete" in blocked_summary.final_message
+
+
+def test_agent_regrounds_for_needs_fresh_screen_without_counting_failure(tmp_path: Path):
+    cfg = _make_config(tmp_path, max_retries=1)
+    open_chrome = ActionCommand(
+        action=ActionType.CLICK,
+        x=500,
+        y=950,
+        target_description="Chrome dock icon",
+        reasoning="Open Chrome",
+    )
+    click_profile_ungrounded = ActionCommand(
+        action=ActionType.CLICK,
+        target_description="Navneet Krishnan profile",
+        reasoning="Profile picker opens after launching Chrome",
+        needs_fresh_screen=True,
+    )
+    click_profile_grounded = ActionCommand(
+        action=ActionType.CLICK,
+        x=420,
+        y=510,
+        target_description="Navneet Krishnan profile",
+        reasoning="Click visible profile card",
+    )
+    brain = ScriptedMultiStepBrain(
+        plans=[
+            ActionPlan(
+                overall_goal="Open Chrome and click profile",
+                steps=[open_chrome, click_profile_ungrounded],
+            ),
+            ActionPlan(
+                overall_goal="Click profile on newly opened Chrome picker",
+                steps=[click_profile_grounded],
+            ),
+        ],
+        validations=[
+            ValidationResult(success=True, reason="Chrome profile picker opened"),
+            ValidationResult(success=True, reason="Navneet Krishnan profile opened"),
+        ],
+    )
+    agent = AuraAgent(
+        config=cfg,
+        brain=brain,
+        executor=ActionExecutor(dry_run=True, fallback_screen_size=(1440, 900)),
+        screenshot_fn=lambda: make_placeholder_screenshot(200, 120),
+        sleep_fn=lambda _: None,
+    )
+
+    summary = agent.run("Open Chrome from the dock and click Navneet Krishnan profile")
+    assert summary.success is True
+    assert len(summary.completed_steps) == 2
+    assert summary.completed_steps[0] == open_chrome
+    assert summary.completed_steps[1] == click_profile_grounded
+    # Even with max_retries=1, the screen transition reground succeeded without counting as a failure
+    assert brain.plan_calls[1]["failure_context"] is None
+    assert brain.plan_calls[1]["completed_steps"] == [open_chrome]
+

@@ -102,27 +102,38 @@ class ActionExecutor:
         elif action == ActionType.CLICK:
             assert pixel_x is not None and pixel_y is not None
             gui.moveTo(pixel_x, pixel_y, duration=self.move_duration)
+            if self._gui is None or self.move_duration > 0:
+                time.sleep(0.08)
             gui.click(x=pixel_x, y=pixel_y, button=command.button.value)
         elif action == ActionType.DOUBLE_CLICK:
             assert pixel_x is not None and pixel_y is not None
             gui.moveTo(pixel_x, pixel_y, duration=self.move_duration)
+            if self._gui is None or self.move_duration > 0:
+                time.sleep(0.08)
             gui.doubleClick(x=pixel_x, y=pixel_y, button=command.button.value)
         elif action == ActionType.RIGHT_CLICK:
             assert pixel_x is not None and pixel_y is not None
             gui.moveTo(pixel_x, pixel_y, duration=self.move_duration)
+            if self._gui is None or self.move_duration > 0:
+                time.sleep(0.08)
             gui.rightClick(x=pixel_x, y=pixel_y)
         elif action == ActionType.TYPE:
             if not command.text:
                 raise ValueError("Action 'type' requires non-empty 'text'.")
+            if not command.text.isascii():
+                print(
+                    f"[executor] warning: non-ASCII characters in {command.text!r} "
+                    "may be skipped by pyautogui.write()"
+                )
             gui.write(command.text, interval=0.02)
         elif action == ActionType.PRESS:
             if not command.key:
                 raise ValueError("Action 'press' requires 'key'.")
-            gui.press(command.key)
+            gui.press(self._normalize_key(command.key))
         elif action == ActionType.HOTKEY:
             if not command.keys:
                 raise ValueError("Action 'hotkey' requires non-empty 'keys' list.")
-            gui.hotkey(*command.keys)
+            gui.hotkey(*(self._normalize_key(k) for k in command.keys))
         elif action == ActionType.SCROLL:
             amount = command.scroll_amount if command.scroll_amount is not None else -5
             if pixel_x is not None and pixel_y is not None:
@@ -140,6 +151,21 @@ class ActionExecutor:
             pixel_x=pixel_x,
             pixel_y=pixel_y,
         )
+
+    @staticmethod
+    def _normalize_key(key: str) -> str:
+        normalized = key.strip().lower()
+        aliases = {
+            "cmd": "command",
+            "meta": "command",
+            "super": "command",
+            "control": "ctrl",
+            "return": "enter",
+            "esc": "escape",
+            "del": "delete",
+            "opt": "option",
+        }
+        return aliases.get(normalized, normalized)
 
     @staticmethod
     def _describe_action(

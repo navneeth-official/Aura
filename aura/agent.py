@@ -1,4 +1,4 @@
-"""Baseline Skydive loop controller: transcribe -> [plan -> execute -> validate]*."""
+"""Multi-subtask Skydive loop: transcribe -> [plan sequence -> execute & verify each -> replan from failure]*."""
 
 from __future__ import annotations
 
@@ -10,12 +10,18 @@ from typing import Callable
 from aura.config import AuraConfig
 from aura.executor import ActionExecutor
 from aura.gemini_client import AuraBrain
-from aura.schemas import ActionCommand, ActionType, AttemptRecord, RunSummary, ValidationResult
+from aura.schemas import (
+    ActionCommand,
+    ActionType,
+    AttemptRecord,
+    FailureContext,
+    RunSummary,
+)
 from aura.screen import Screenshot, capture_screenshot
 
 
 class AuraAgent:
-    """Orchestrates the 4-step baseline single-screen voice-to-action loop."""
+    """Orchestrates voice transcription, multi-subtask planning, per-step validation, and replanning."""
 
     def __init__(
         self,
@@ -57,14 +63,14 @@ class AuraAgent:
         return str(shot.save(run_dir / filename))
 
     def run_from_audio(self, audio_bytes: bytes, mime_type: str = "audio/wav") -> RunSummary:
-        """Step (i): transcribe audio command, then execute the screenshot loop."""
+        """Step (i): transcribe audio command, then execute the multi-subtask screenshot loop."""
         print("[i] Transcribing voice command...")
         transcript = self.brain.transcribe_audio(audio_bytes, mime_type=mime_type)
         print(f"[i] Transcript: {transcript}")
         return self.run(transcript)
 
     def run(self, command: str) -> RunSummary:
-        """Run steps (ii) -> (iii) -> (iv), retrying up to max_retries on validation failure."""
+        """Plan all subtasks, execute and validate each one, and replan from any failed step."""
         command = command.strip()
         if not command:
             raise ValueError("Command text cannot be empty.")
@@ -73,115 +79,224 @@ class AuraAgent:
         self._save_text(run_dir, "transcript.txt", command + "\n")
 
         attempts: list[AttemptRecord] = []
-        previous_action: ActionCommand | None = None
-        previous_validation: ValidationResult | None = None
+        completed_steps: list[ActionCommand] = []
+        plan_files: list[str] = []
+        failure_context: FailureContext | None = None
+        global_attempt = 0
         success = False
         final_message = ""
 
-        for attempt_num in range(1, self.config.max_retries + 1):
-            print(f"\n--- Attempt {attempt_num}/{self.config.max_retries} ---")
+        failure_rounds = 0
+        round_num = 0
+        max_rounds = self.config.max_retries + 20  # generous cap for multi-screen transitions
+        last_after_shot: Screenshot | None = None
 
-            # Step (ii): Capture current screen & generate execution command JSON
-            before = self.screenshot_fn()
-            before_path = self._save_image(run_dir, f"attempt_{attempt_num}_before.png", before)
+        while round_num < max_rounds:
+            round_num += 1
+            print(
+                f"\n=== Planning Round {round_num} "
+                f"(failures: {failure_rounds}/{self.config.max_retries}) ==="
+            )
 
-            print("[ii] Sending screenshot + command to vision model...")
-            action = self.brain.plan_action(
-                before,
+            # Step (ii): Capture current screen (or reuse latest after-screenshot) and plan remaining subtasks
+            planning_shot = last_after_shot if last_after_shot is not None else self.screenshot_fn()
+            print("[ii] Sending screenshot + command to vision model for multi-step plan...")
+            plan = self.brain.plan_actions(
+                planning_shot,
                 command,
-                attempt=attempt_num,
-                previous_action=previous_action,
-                previous_validation=previous_validation,
+                round_number=round_num,
+                completed_steps=completed_steps or None,
+                failure_context=failure_context,
             )
-            action_path = self._save_text(
-                run_dir,
-                f"attempt_{attempt_num}_action.json",
-                action.model_dump_json(indent=2) + "\n",
-            )
-            print(f"[ii] Planned action JSON: {action.action.value} -> {action.target_description}")
 
-            # Handle early-exit actions from the planner
-            if action.action == ActionType.DONE:
-                execution = self.executor.execute(action)
+            plan_path = self._save_text(
+                run_dir,
+                f"round_{round_num}_plan.json",
+                plan.model_dump_json(indent=2, exclude_none=True) + "\n",
+            )
+            if plan_path is not None:
+                plan_files.append(plan_path)
+
+            total_steps = len(plan.steps)
+            print(f"[ii] Planned {total_steps} subtask(s) for goal: {plan.overall_goal}")
+            for idx, step in enumerate(plan.steps, start=1):
+                detail = f" text={step.text!r}" if step.text else ""
+                coords = f" ({step.x}, {step.y})" if step.x is not None and step.y is not None else ""
+                fresh_tag = " [needs fresh screen]" if step.needs_fresh_screen else ""
+                print(
+                    f"     {idx}. {step.action.value}{coords}{detail}{fresh_tag} "
+                    f"-> {step.target_description}"
+                )
+
+            if total_steps == 0:
+                success = True
+                final_message = "No remaining subtasks planned; task complete."
+                break
+
+            round_failed = False
+            needs_reground = False
+            aborted = False
+            last_after_shot = planning_shot
+
+            pointer_actions = (
+                ActionType.MOVE,
+                ActionType.CLICK,
+                ActionType.DOUBLE_CLICK,
+                ActionType.RIGHT_CLICK,
+            )
+
+            for step_idx, step in enumerate(plan.steps, start=1):
+                # Re-ground on a fresh screenshot before executing a step whose target wasn't visible yet
+                ungrounded_pointer = step.action in pointer_actions and (step.x is None or step.y is None)
+                if step_idx > 1 and (step.needs_fresh_screen or ungrounded_pointer):
+                    print(
+                        f"\n[ii] Subtask {step_idx}/{total_steps} ({step.target_description}) "
+                        "needs the updated screen; re-grounding remaining subtasks..."
+                    )
+                    failure_context = None
+                    needs_reground = True
+                    break
+
+                global_attempt += 1
+                prefix = f"round_{round_num}_step_{step_idx}"
+                print(f"\n--- Round {round_num} | Subtask {step_idx}/{total_steps}: {step.action.value} ---")
+
+                # Capture fresh before-screenshot (reuse latest after-screenshot so step 1 matches planning)
+                before = last_after_shot if last_after_shot is not None else self.screenshot_fn()
+                before_path = self._save_image(run_dir, f"{prefix}_before.png", before)
+                action_path = self._save_text(
+                    run_dir,
+                    f"{prefix}_action.json",
+                    step.model_dump_json(indent=2, exclude_none=True) + "\n",
+                )
+
+                # Early-exit terminal actions
+                if step.action == ActionType.DONE:
+                    execution = self.executor.execute(step)
+                    attempts.append(
+                        AttemptRecord(
+                            attempt=global_attempt,
+                            round_number=round_num,
+                            step_number=step_idx,
+                            total_steps_in_round=total_steps,
+                            action=step,
+                            execution=execution,
+                            before_image=before_path,
+                            action_file=action_path,
+                        )
+                    )
+                    completed_steps.append(step)
+                    success = True
+                    final_message = f"Task complete (round {round_num}, step {step_idx}): {step.reasoning}"
+                    aborted = True
+                    break
+
+                if step.action == ActionType.CANNOT_COMPLETE:
+                    execution = self.executor.execute(step)
+                    attempts.append(
+                        AttemptRecord(
+                            attempt=global_attempt,
+                            round_number=round_num,
+                            step_number=step_idx,
+                            total_steps_in_round=total_steps,
+                            action=step,
+                            execution=execution,
+                            before_image=before_path,
+                            action_file=action_path,
+                        )
+                    )
+                    success = False
+                    final_message = f"Cannot complete from current screen: {step.reasoning}"
+                    aborted = True
+                    break
+
+                # Step (iii): Execute this subtask
+                print(f"[iii] Executing subtask {step_idx}/{total_steps}...")
+                execution = self.executor.execute(step)
+                print(f"[iii] {execution.message}")
+
+                if not self.config.dry_run and self.config.action_settle_seconds > 0:
+                    self.sleep_fn(self.config.action_settle_seconds)
+
+                # Step (iv): Capture updated screenshot & verify THIS subtask
+                after = self.screenshot_fn()
+                after_path = self._save_image(run_dir, f"{prefix}_after.png", after)
+
+                print(f"[iv] Validating subtask {step_idx}/{total_steps} against updated screenshot...")
+                validation = self.brain.validate_action(
+                    before,
+                    after,
+                    command,
+                    step,
+                    step_number=step_idx,
+                    total_steps=total_steps,
+                )
+                validation_path = self._save_text(
+                    run_dir,
+                    f"{prefix}_validation.json",
+                    validation.model_dump_json(indent=2) + "\n",
+                )
+                print(f"[iv] Subtask {step_idx} validation success={validation.success}: {validation.reason}")
+
                 attempts.append(
                     AttemptRecord(
-                        attempt=attempt_num,
-                        action=action,
+                        attempt=global_attempt,
+                        round_number=round_num,
+                        step_number=step_idx,
+                        total_steps_in_round=total_steps,
+                        action=step,
                         execution=execution,
+                        validation=validation,
                         before_image=before_path,
+                        after_image=after_path,
                         action_file=action_path,
+                        validation_file=validation_path,
                     )
                 )
-                success = True
-                final_message = f"Task already complete: {action.reasoning}"
-                break
 
-            if action.action == ActionType.CANNOT_COMPLETE:
-                execution = self.executor.execute(action)
-                attempts.append(
-                    AttemptRecord(
-                        attempt=attempt_num,
-                        action=action,
-                        execution=execution,
-                        before_image=before_path,
-                        action_file=action_path,
+                if not validation.success:
+                    failure_rounds += 1
+                    if validation.suggestion:
+                        print(f"[iv] Replan suggestion: {validation.suggestion}")
+                    failure_context = FailureContext(
+                        failed_step=step,
+                        validation=validation,
+                        remaining_steps=plan.steps[step_idx:],
                     )
-                )
-                success = False
-                final_message = f"Cannot complete from current screen: {action.reasoning}"
+                    final_message = (
+                        f"Failed at round {round_num}, subtask {step_idx}/{total_steps} "
+                        f"({step.action.value}). Last reason: {validation.reason}"
+                    )
+                    last_after_shot = after
+                    round_failed = True
+                    if failure_rounds >= self.config.max_retries:
+                        print(f"[iv] Reached max failure limit ({self.config.max_retries}); stopping.")
+                        aborted = True
+                    else:
+                        print(
+                            f"[iv] Stopping round {round_num} at subtask {step_idx}; "
+                            "will replan from where it failed."
+                        )
+                    break
+
+                completed_steps.append(step)
+                last_after_shot = after
+
+            if aborted:
                 break
 
-            # Step (iii): Execute the JSON command locally
-            print("[iii] Executing action...")
-            execution = self.executor.execute(action)
-            print(f"[iii] {execution.message}")
-
-            # Give the OS UI a brief moment to settle before capturing the after screenshot
-            if not self.config.dry_run and self.config.action_settle_seconds > 0:
-                self.sleep_fn(self.config.action_settle_seconds)
-
-            # Step (iv): Capture post-action screenshot & validate completion
-            after = self.screenshot_fn()
-            after_path = self._save_image(run_dir, f"attempt_{attempt_num}_after.png", after)
-
-            print("[iv] Validating action result against updated screenshot...")
-            validation = self.brain.validate_action(before, after, command, action)
-            validation_path = self._save_text(
-                run_dir,
-                f"attempt_{attempt_num}_validation.json",
-                validation.model_dump_json(indent=2) + "\n",
-            )
-            print(f"[iv] Validation success={validation.success}: {validation.reason}")
-
-            attempts.append(
-                AttemptRecord(
-                    attempt=attempt_num,
-                    action=action,
-                    execution=execution,
-                    validation=validation,
-                    before_image=before_path,
-                    after_image=after_path,
-                    action_file=action_path,
-                    validation_file=validation_path,
-                )
-            )
-
-            if validation.success:
+            if not round_failed and not needs_reground:
                 success = True
-                final_message = f"Succeeded on attempt {attempt_num}: {validation.reason}"
+                final_message = (
+                    f"Completed all {len(completed_steps)} subtask(s) in {round_num} planning round(s)."
+                )
                 break
-
-            if validation.suggestion:
-                print(f"[iv] Next-attempt suggestion: {validation.suggestion}")
-            previous_action = action
-            previous_validation = validation
-            final_message = (
-                f"Failed after {attempt_num} attempt(s). Last reason: {validation.reason}"
-            )
 
         summary = RunSummary(
             transcript=command,
             success=success,
+            completed_steps=completed_steps,
+            plan_files=plan_files,
             attempts=attempts,
             final_message=final_message,
             run_dir=str(run_dir) if run_dir is not None else None,

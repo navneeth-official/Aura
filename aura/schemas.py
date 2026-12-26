@@ -86,21 +86,52 @@ class ActionCommand(BaseModel):
         default="normalized_1000",
         description="Coordinate system for x and y.",
     )
+    needs_fresh_screen: bool = Field(
+        default=False,
+        description=(
+            "Set true when this subtask targets an element that is NOT visible on the current "
+            "screenshot yet (for example, clicking a Chrome profile after opening Chrome from the dock). "
+            "Leave x and y as null; Aura will capture a fresh screenshot and ground it after prior steps run."
+        ),
+    )
+
+
+class ActionPlan(BaseModel):
+    """Ordered list of atomic UI subtasks produced by the vision model (no step count limit)."""
+
+    overall_goal: str = Field(
+        description="Brief restatement of the user's complete request or remaining goal from the current screen."
+    )
+    steps: list[ActionCommand] = Field(
+        description="Ordered sequence of atomic subtasks to execute one by one. Include every action needed (e.g. click then type then press) with no artificial limit on count."
+    )
+    notes: Optional[str] = Field(
+        default=None,
+        description="Optional brief note about sequencing or anything to watch for.",
+    )
 
 
 class ValidationResult(BaseModel):
     """Post-action verification JSON returned by the vision model."""
 
     success: bool = Field(
-        description="True only if the after-screenshot clearly shows the user's requested task succeeded."
+        description="True only if the after-screenshot clearly shows THIS specific subtask succeeded."
     )
     reason: str = Field(
-        description="Concrete visual evidence comparing the before and after screenshots."
+        description="Concrete visual evidence comparing the before and after screenshots (ignoring terminal logs)."
     )
     suggestion: Optional[str] = Field(
         default=None,
-        description="If success is False, actionable guidance for the next attempt (e.g. slightly lower, double-click instead, focus input first).",
+        description="If success is False, actionable guidance for replanning from the failed subtask.",
     )
+
+
+class FailureContext(BaseModel):
+    """Context passed to the planner when replanning remaining subtasks after a step fails."""
+
+    failed_step: ActionCommand
+    validation: ValidationResult
+    remaining_steps: list[ActionCommand] = Field(default_factory=list)
 
 
 class ExecutionOutcome(BaseModel):
@@ -114,9 +145,12 @@ class ExecutionOutcome(BaseModel):
 
 
 class AttemptRecord(BaseModel):
-    """Full audit record for a single ii -> iii -> iv cycle."""
+    """Full audit record for a single executed subtask within a planning round."""
 
     attempt: int
+    round_number: int = 1
+    step_number: int = 1
+    total_steps_in_round: int = 1
     action: ActionCommand
     execution: ExecutionOutcome
     validation: Optional[ValidationResult] = None
@@ -131,7 +165,9 @@ class RunSummary(BaseModel):
 
     transcript: str
     success: bool
-    attempts: list[AttemptRecord]
+    completed_steps: list[ActionCommand] = Field(default_factory=list)
+    plan_files: list[str] = Field(default_factory=list)
+    attempts: list[AttemptRecord] = Field(default_factory=list)
     final_message: str
     run_dir: Optional[str] = None
 

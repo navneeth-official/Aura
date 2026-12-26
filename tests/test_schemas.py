@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from aura.audio import detect_audio_mime_type
-from aura.schemas import ActionCommand, ActionType, ValidationResult, normalized_to_pixels
+from aura.schemas import ActionCommand, ActionPlan, ActionType, ValidationResult, normalized_to_pixels
 
 
 def test_normalized_to_pixels_corners_and_center():
@@ -63,3 +63,34 @@ def test_detect_audio_mime_type():
     assert detect_audio_mime_type("cmd.MP3") == "audio/mp3"
     assert detect_audio_mime_type("voice.m4a") == "audio/m4a"
     assert detect_audio_mime_type("clip.unknownext") == "audio/wav"
+
+
+def test_action_plan_json_round_trip():
+    plan = ActionPlan(
+        overall_goal="Write Navneet Krishnan in chat and send",
+        steps=[
+            ActionCommand(
+                action=ActionType.CLICK,
+                x=600,
+                y=900,
+                target_description="Chat input",
+                reasoning="Focus input",
+            ),
+            ActionCommand(
+                action=ActionType.TYPE,
+                text="Navneet Krishnan",
+                target_description="Chat input",
+                reasoning="Type name",
+            ),
+            ActionCommand(
+                action=ActionType.PRESS,
+                key="enter",
+                target_description="Chat input",
+                reasoning="Send",
+            ),
+        ],
+    )
+    restored = ActionPlan.model_validate_json(plan.model_dump_json())
+    assert restored == plan
+    assert len(restored.steps) == 3
+
