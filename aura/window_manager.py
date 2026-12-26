@@ -387,19 +387,27 @@ def _list_standard_windows_macos() -> list[WindowInfo]:
                     repeat with i from 1 to winCount
                         try
                             set w to window i
-                            set sr to ""
+                            set isMin to false
                             try
-                                set sr to value of attribute "AXSubrole" of w
+                                if value of attribute "AXMinimized" of w is true then
+                                    set isMin to true
+                                end if
                             end try
-                            if sr is "" or sr is "AXStandardWindow" or sr is "AXDialog" then
-                                set {{px, py}} to position of w
-                                set {{sw, sh}} to size of w
-                                if sw >= 260 and sh >= 180 then
-                                    set wtitle to ""
-                                    try
-                                        set wtitle to name of w
-                                    end try
-                                    set end of rows to (appName & "\t" & (i as string) & "\t" & (px as string) & "\t" & (py as string) & "\t" & (sw as string) & "\t" & (sh as string) & "\t" & wtitle)
+                            if isMin is false then
+                                set sr to ""
+                                try
+                                    set sr to value of attribute "AXSubrole" of w
+                                end try
+                                if sr is "" or sr is "AXStandardWindow" or sr is "AXDialog" then
+                                    set {{px, py}} to position of w
+                                    set {{sw, sh}} to size of w
+                                    if sw >= 260 and sh >= 180 then
+                                        set wtitle to ""
+                                        try
+                                            set wtitle to name of w
+                                        end try
+                                        set end of rows to (appName & "\t" & (i as string) & "\t" & (px as string) & "\t" & (py as string) & "\t" & (sw as string) & "\t" & (sh as string) & "\t" & wtitle)
+                                    end if
                                 end if
                             end if
                         end try
@@ -850,18 +858,27 @@ def maximize_frontmost_window(
         return 0
     width, height = screen
 
-    active_app = get_frontmost_app_macos()
-    windows = _list_standard_windows_macos()
-    if not windows:
-        return 0
+    # Cold-launched macOS apps (Music, TV, Steam, App Store) often take 1-3s to draw their first window.
+    lower_reason = reason.lower()
+    is_launch = any(k in lower_reason for k in ("dock", "launch", "open", "double_click"))
+    max_attempts = 6 if is_launch else 1
 
-    target_windows = [w for w in windows if w.app_name == active_app] if active_app else []
-    if not target_windows:
-        # Fall back to the first visible non-terminal app window if frontmost was Terminal
-        first_app = windows[0].app_name
-        target_windows = [w for w in windows if w.app_name == first_app]
+    target_windows: list[WindowInfo] = []
+    for attempt in range(max_attempts):
+        active_app = get_frontmost_app_macos()
+        windows = _list_standard_windows_macos()
+        target_windows = [w for w in windows if w.app_name == active_app] if active_app else []
+        if not target_windows and windows:
+            first_app = windows[0].app_name
+            target_windows = [w for w in windows if w.app_name == first_app]
+        if target_windows:
+            break
+        if attempt < max_attempts - 1:
+            time.sleep(0.5)
 
     if not target_windows:
+        suffix = f" ({reason})" if reason else ""
+        print(f"[window] No visible app window found to expand yet{suffix}.")
         return 0
 
     full_slot = compute_window_layout(
@@ -914,10 +931,10 @@ def minimize_all_windows(
     exclude_apps: tuple[str, ...] = (),
     reason: str = "",
 ) -> list[str]:
-    """Minimize (or hide if an app resists minimizing) every visible non-terminal window.
+    """Minimize (or hide if an app resists minimizing) every currently UN-MINIMIZED non-terminal window.
 
     Exits native AXFullScreen first because macOS cannot minimize fullscreen windows directly.
-    Returns the list of app names that were minimized/hidden so they can be restored at the end.
+    Skips already-minimized apps so they are not falsely recorded as belonging to the latest task.
     """
     if not config.auto_minimize_between_tasks or config.dry_run:
         return []
@@ -937,26 +954,38 @@ def minimize_all_windows(
             set appName to name of p
             if ignoredApps does not contain appName then
                 set didAny to false
+                set hadUnminimized to false
                 try
                     set winCount to count of windows of p
                     repeat with w in windows of p
+                        set isMin to false
                         try
-                            set value of attribute "AXMinimized" of w to true
-                            set didAny to true
-                        end try
-                    end repeat
-                    -- Verify none stayed un-minimized; hide process (Cmd+H equivalent) as fallback
-                    set stillShown to false
-                    repeat with w in windows of p
-                        try
-                            if value of attribute "AXMinimized" of w is false then
-                                set stillShown to true
+                            if value of attribute "AXMinimized" of w is true then
+                                set isMin to true
                             end if
                         end try
+                        if isMin is false then
+                            set hadUnminimized to true
+                            try
+                                set value of attribute "AXMinimized" of w to true
+                                set didAny to true
+                            end try
+                        end if
                     end repeat
-                    if (winCount > 0 and (stillShown or not didAny)) then
-                        set visible of p to false
-                        set didAny to true
+                    if hadUnminimized is true then
+                        -- Verify none stayed un-minimized; hide process (Cmd+H equivalent) as fallback
+                        set stillShown to false
+                        repeat with w in windows of p
+                            try
+                                if value of attribute "AXMinimized" of w is false then
+                                    set stillShown to true
+                                end if
+                            end try
+                        end repeat
+                        if (winCount > 0 and (stillShown or not didAny)) then
+                            set visible of p to false
+                            set didAny to true
+                        end if
                     end if
                 on error
                     try

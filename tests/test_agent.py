@@ -585,6 +585,56 @@ def test_agent_retries_ambiguous_screenshot_before_succeeding(tmp_path: Path):
     assert summary.completed_steps == [click_mail]
 
 
+def test_agent_regrounds_after_scroll_before_pointer_click(tmp_path: Path):
+    cfg = _make_config(tmp_path, max_retries=0)
+    scroll_step = ActionCommand(
+        action=ActionType.SCROLL,
+        x=600,
+        y=500,
+        scroll_amount=-5,
+        target_description="Music library list",
+        reasoning="Scroll down to reveal songs",
+    )
+    stale_click_after_scroll = ActionCommand(
+        action=ActionType.CLICK,
+        x=600,
+        y=650,
+        target_description="12th song (guessed pre-scroll)",
+        reasoning="Click song after scrolling",
+    )
+    fresh_click_after_scroll = ActionCommand(
+        action=ActionType.CLICK,
+        x=420,
+        y=580,
+        target_description="12th song (grounded post-scroll)",
+        reasoning="Click exact visible song on scrolled screenshot",
+    )
+    brain = ScriptedMultiStepBrain(
+        plans=[
+            ActionPlan(overall_goal="Scroll and click song", steps=[scroll_step, stale_click_after_scroll]),
+            ActionPlan(overall_goal="Click song on scrolled screen", steps=[fresh_click_after_scroll]),
+        ],
+        validations=[
+            ValidationResult(success=True, reason="Scrolled list down"),
+            ValidationResult(success=True, reason="Clicked 12th song"),
+        ],
+    )
+    agent = AuraAgent(
+        config=cfg,
+        brain=brain,
+        executor=ActionExecutor(dry_run=True, fallback_screen_size=(1440, 900)),
+        screenshot_fn=lambda: make_placeholder_screenshot(200, 120),
+        sleep_fn=lambda _: None,
+    )
+    summary = agent.run("Scroll down and click the 12th song")
+    assert summary.success is True
+    assert summary.completed_steps == [scroll_step, fresh_click_after_scroll]
+    # Round 2 re-planned cleanly on scrolled screenshot without counting a failure
+    assert brain.plan_calls[1]["failure_context"] is None
+    assert brain.plan_calls[1]["completed_steps"] == [scroll_step]
+
+
+
 
 
 

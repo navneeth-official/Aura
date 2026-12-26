@@ -66,6 +66,9 @@ Rules:
     2) action="click" on the Navneet Krishnan profile (x=null, y=null, needs_fresh_screen=true) — because the profile picker is not visible yet!
 - Keep every keyboard typing input as ONE single `type` subtask containing the full string to type (never split a sentence/name across multiple `type` steps).
 - Supported action types: move, click, double_click, right_click, drag, type, press, hotkey, scroll, wait, done, cannot_complete.
+- POST-SCROLL RE-GROUNDING: After ANY `scroll` step, ALWAYS set `needs_fresh_screen=true` (and `x=null, y=null`) on the next pointer click/double_click so Aura captures the scrolled screenshot before picking exact coordinates. NEVER guess coordinates for elements that are not visible before scrolling!
+- MEDIA PLAYBACK: Do NOT blindly use `press: "return"` to play a song/movie inside an album or library view unless a playable track row is visibly highlighted/selected; prefer clicking the visible **Play** button or **double-clicking** the specific song/movie card.
+- DO NOT HIDE / MINIMIZE MANUALLY: Even if the user's goal says "put that in the background" / "keep that in the background", do NOT emit `command+h` or `command+m` at the end of the plan — Aura verifies the task visually first and then automatically minimizes/hides the app right after!
 - GOAL-ORIENTED FLEXIBILITY (DO NOT FOLLOW LITERAL UI LABELS BLINDLY):
   - Focus on achieving the user's real end goal using what the screenshot actually shows.
   - For example, if the user asks to "open Apple TV and play the first movie", and the Library -> Movies tab is empty ("Add to Your Library" with no movies), ADAPT by clicking Home, Store, or Apple TV+ / Search to find an actual playable movie instead of clicking empty space!
@@ -120,8 +123,9 @@ You are given:
 
 Your job is STRICT:
 - Set complete=true ONLY if EVERY SINGLE clause/action requested in the assigned goal has been completed.
+- Aura automatically minimizes/puts the app in the background right after this audit returns complete=true, so treat "put that in the background" / "keep that in the background" as satisfied automatically once the app's actual action is done!
 - Accept goal-equivalent paths (for example, playing a movie found in Apple TV Home/Store satisfies "open Apple TV and play the first movie" when Library is empty).
-- If ANY part of the assigned goal has NOT been executed yet, set complete=false and list ONLY the unfinished parts in `remaining_work` (do NOT re-list steps that are already completed!).
+- If ANY part of the assigned goal has NOT been executed yet, set complete=false and list ONLY the unfinished parts in `remaining_work` (do NOT re-list steps that are already completed or ask to hide/minimize the app!).
 - Do NOT mark complete=true just because the last planned subtask succeeded.
 - Ignore Aura's own Terminal log window when inspecting the screenshot.
 """

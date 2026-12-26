@@ -253,15 +253,23 @@ class AuraAgent:
                 try:
                     for step_idx, step in enumerate(plan.steps, start=1):
                         # Re-ground on a fresh screenshot before executing a step whose target wasn't visible yet
+                        # or any pointer click immediately after a scroll (coordinates shifted!).
                         ungrounded_pointer = step.action in pointer_actions and (step.x is None or step.y is None)
-                        if step_idx > 1 and (step.needs_fresh_screen or ungrounded_pointer):
+                        prev_was_scroll = (
+                            step_idx > 1
+                            and plan.steps[step_idx - 2].action == ActionType.SCROLL
+                            and step.action in pointer_actions
+                        )
+                        if step_idx > 1 and (step.needs_fresh_screen or ungrounded_pointer or prev_was_scroll):
                             if holding_focus_lock:
                                 self._release_input()
                                 holding_focus_lock = False
-                            self._log(
-                                f"\n[ii] Subtask {step_idx}/{total_steps} ({step.target_description}) "
-                                "needs the updated screen; re-grounding remaining subtasks..."
+                            reason_note = (
+                                "follows a scroll; re-grounding on scrolled screenshot..."
+                                if prev_was_scroll
+                                else "needs the updated screen; re-grounding remaining subtasks..."
                             )
+                            self._log(f"\n[ii] Subtask {step_idx}/{total_steps} ({step.target_description}) {reason_note}")
                             failure_context = None
                             needs_reground = True
                             break
