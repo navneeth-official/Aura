@@ -19,6 +19,7 @@ from aura.schemas import (
     ActionType,
     FailureContext,
     GoalCheckResult,
+    InterruptDecision,
     NormalizedBox,
     TaskDecomposition,
     TaskTrack,
@@ -28,6 +29,33 @@ from aura.screen import Screenshot
 
 T = TypeVar("T", bound=BaseModel)
 R = TypeVar("R")
+
+INTERRUPT_ROUTER_SYSTEM_PROMPT = """You are Aura's real-time mid-execution interrupt & modification router.
+The user spoke a NEW voice instruction ("Hey Aura, ...") WHILE Aura is already executing a task sequence.
+
+You are given:
+1. The user's NEW modification / interrupt utterance (may be ONE modification OR multiple combined modifications!).
+2. The currently ACTIVE task frame (and its stack depth + steps already completed).
+3. Any SUSPENDED outer frames already waiting on the call stack (for recursive nested interrupts!).
+4. The list of PENDING original tasks that have NOT started yet.
+5. The list of COMPLETED tasks that ALREADY ran (e.g., Music that may already be playing in the background!).
+6. Optional current screenshot.
+
+Return a structured `InterruptDecision` JSON following these EXACT rules:
+- CASE 1 — Target task has NOT started yet (it is in PENDING):
+  - Modify it in place using `updated_tracks` (`track_id`, `new_goal`) so the OLD version NEVER even starts!
+  - If the user says to skip/cancel a pending task, add its ID to `cancelled_track_ids`.
+- CASE 2 — Target task ALREADY started/completed (e.g. "play song X instead of Y", and Music already started playing Y in the background while Aura is now in Photos):
+  - Put an urgent immediate task in `preempt_tasks` (e.g. `"Open Music and immediately switch playback to song X."`).
+  - Set `resume_current = true` so Aura IMMEDIATELY pauses/saves the current task, runs `preempt_tasks` right now, and then automatically resumes the interrupted task right where it left off!
+- CASE 3 — User modifies the CURRENTLY ACTIVE task itself (e.g. Aura is currently opening song Y in Music, and user says "play song X instead"):
+  - Set `resume_current = false` (or `true` with `resume_goal_override`) and put the modified task(s) in `preempt_tasks`.
+- CASE 4 — Multiple modifications in ONE utterance (e.g. "play song X instead AND open Notes and write hello, then change the Chrome search to Gemini"):
+  - Put ALL immediate actions in order inside `preempt_tasks`, put pending edits in `updated_tracks`, and keep `resume_current = true` so Aura finishes EVERY modification and then returns cleanly to its interrupted task!
+- CASE 5 — Recursive / nested interrupt (stack depth > 0, user interrupts an interrupt!):
+  - Treat the active interrupt frame just like the current task: push the new `preempt_tasks` right on top so Aura finishes the newest modification, pops back to the previous interrupt frame, finishes it, and finally pops back to the original task!
+- Always write a short, natural, 1-sentence `reply_text` confirming what you will do (spoken aloud and shown as a desktop subtitle).
+"""
 
 CONTEXT_ANALYZER_SYSTEM_PROMPT = """You are Aura's task decomposer for strict sequential execution.
 You are given:
@@ -238,6 +266,18 @@ class AuraBrain(Protocol):
         command: str,
         completed_steps: list[ActionCommand],
     ) -> GoalCheckResult: ...
+
+    def plan_interrupt(
+        self,
+        screenshot: Screenshot,
+        interrupt_text: str,
+        *,
+        active_track: TaskTrack,
+        active_completed_steps: list[ActionCommand],
+        stack_frames: list[TaskTrack],
+        pending_tracks: list[TaskTrack],
+        completed_tracks: list[TaskTrack],
+    ) -> InterruptDecision: ...
 
 
 class GeminiClient:
@@ -559,6 +599,63 @@ class GeminiClient:
 
         return self._call_with_retry("check_goal_complete", _do_check)
 
+    def plan_interrupt(
+        self,
+        screenshot: Screenshot,
+        interrupt_text: str,
+        *,
+        active_track: TaskTrack,
+        active_completed_steps: list[ActionCommand],
+        stack_frames: list[TaskTrack],
+        pending_tracks: list[TaskTrack],
+        completed_tracks: list[TaskTrack],
+    ) -> InterruptDecision:
+        """Route a mid-execution 'Hey Aura, ...' modification against the live task stack."""
+        from google.genai import types
+
+        state_summary = json.dumps(
+            {
+                "active_task": {
+                    "track_id": active_track.track_id,
+                    "name": active_track.name,
+                    "goal": active_track.goal,
+                    "completed_steps": [s.target_description for s in active_completed_steps],
+                },
+                "suspended_call_stack": [
+                    {"track_id": t.track_id, "name": t.name, "goal": t.goal}
+                    for t in stack_frames
+                ],
+                "pending_not_started": [
+                    {"track_id": t.track_id, "name": t.name, "goal": t.goal}
+                    for t in pending_tracks
+                ],
+                "already_completed_or_running_in_background": [
+                    {"track_id": t.track_id, "name": t.name, "goal": t.goal}
+                    for t in completed_tracks
+                ],
+            },
+            indent=2,
+        )
+
+        def _do_route() -> InterruptDecision:
+            response = self._vision_client.models.generate_content(
+                model=self.config.vision_model,
+                contents=[
+                    f"NEW user modification / interrupt utterance: {interrupt_text}",
+                    f"Current execution stack state:\n{state_summary}",
+                    "CURRENT screenshot:",
+                    types.Part.from_bytes(data=screenshot.png_bytes, mime_type=screenshot.mime_type),
+                ],
+                config=self._build_json_config(
+                    self.config.vision_model,
+                    InterruptDecision,
+                    INTERRUPT_ROUTER_SYSTEM_PROMPT,
+                ),
+            )
+            return self._parse_structured(response.text, InterruptDecision)
+
+        return self._call_with_retry("plan_interrupt", _do_route)
+
 
 class MockGeminiClient:
     """Deterministic fake client for testing parallel execution & replanning without API keys."""
@@ -695,4 +792,28 @@ class MockGeminiClient:
             complete=False,
             reason="Mock goal check found remaining subtasks.",
             remaining_work="Finish typing 'Navneet Krishnan'.",
+        )
+
+    def plan_interrupt(
+        self,
+        screenshot: Screenshot,  # noqa: ARG002
+        interrupt_text: str,
+        *,
+        active_track: TaskTrack,  # noqa: ARG002
+        active_completed_steps: list[ActionCommand],  # noqa: ARG002
+        stack_frames: list[TaskTrack],  # noqa: ARG002
+        pending_tracks: list[TaskTrack],  # noqa: ARG002
+        completed_tracks: list[TaskTrack],  # noqa: ARG002
+    ) -> InterruptDecision:
+        return InterruptDecision(
+            reply_text=f"Got it, handling '{interrupt_text}' first, then returning to your previous task.",
+            preempt_tasks=[
+                TaskTrack(
+                    track_id="interrupt_mock",
+                    name="Modification",
+                    goal=interrupt_text,
+                    reasoning="Mock mid-execution interrupt task.",
+                )
+            ],
+            resume_current=True,
         )

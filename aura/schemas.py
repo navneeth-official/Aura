@@ -265,11 +265,55 @@ class TrackSummary(BaseModel):
     run_dir: Optional[str] = None
 
 
+class TrackGoalUpdate(BaseModel):
+    """In-place modification to a pending task that has NOT started executing yet."""
+
+    track_id: str = Field(description="ID of the pending track whose goal should be replaced.")
+    new_goal: str = Field(description="Updated goal text replacing the original pending goal.")
+    reasoning: str = Field(default="", description="Brief reason for replacing this pending track.")
+
+
+class InterruptDecision(BaseModel):
+    """Structured routing decision when the user speaks 'Hey Aura, ...' mid-execution."""
+
+    reply_text: str = Field(
+        description=(
+            "Short, natural spoken acknowledgment (1 sentence) telling the user how Aura is adapting "
+            "(e.g. 'Got it, I will switch the song now and then return to Photos.')."
+        )
+    )
+    updated_tracks: list[TrackGoalUpdate] = Field(
+        default_factory=list,
+        description="Pending (not-yet-started) tracks whose goals should be modified in place.",
+    )
+    cancelled_track_ids: list[str] = Field(
+        default_factory=list,
+        description="Pending track IDs that should be dropped completely.",
+    )
+    preempt_tasks: list[TaskTrack] = Field(
+        default_factory=list,
+        description=(
+            "Ordered list of urgent modification task(s) to push onto the execution stack and run "
+            "IMMEDIATELY before resuming the interrupted task. Use this whenever a task already started "
+            "(e.g. music already playing in the background) or the user requests new immediate action(s)."
+        ),
+    )
+    resume_current: bool = Field(
+        default=True,
+        description="True to resume the currently interrupted task after preempt_tasks finish; False if it was cancelled/replaced.",
+    )
+    resume_goal_override: Optional[str] = Field(
+        default=None,
+        description="Optional replacement goal for the interrupted task when resuming it.",
+    )
+
+
 class RunSummary(BaseModel):
     """Summary persisted for an end-to-end Aura voice command run."""
 
     transcript: str
     success: bool
+    interrupted: bool = False
     completed_steps: list[ActionCommand] = Field(default_factory=list)
     plan_files: list[str] = Field(default_factory=list)
     attempts: list[AttemptRecord] = Field(default_factory=list)

@@ -47,6 +47,9 @@ class AuraConfig:
     silence_rms_threshold: float = 300.0
     command_silence_seconds: float = 1.6
     command_max_seconds: float = 20.0
+    always_on_voice: bool = True
+    voice_feedback: bool = True
+    show_subtitles: bool = True
     # Desktop HUD behavior (hide Aura's own floating pill during screenshots by default, like Skydive)
     hide_hud_during_capture: bool = True
 
@@ -129,5 +132,8 @@ class AuraConfig:
             silence_rms_threshold=float(os.getenv("SILENCE_RMS_THRESHOLD", "300.0")),
             command_silence_seconds=float(os.getenv("COMMAND_SILENCE_SECONDS", "1.6")),
             command_max_seconds=float(os.getenv("COMMAND_MAX_SECONDS", "20.0")),
+            always_on_voice=_env_bool("ALWAYS_ON_VOICE", True),
+            voice_feedback=_env_bool("VOICE_FEEDBACK", True),
+            show_subtitles=_env_bool("SHOW_SUBTITLES", True),
             hide_hud_during_capture=_env_bool("HIDE_HUD_DURING_CAPTURE", True),
         )

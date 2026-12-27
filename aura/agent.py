@@ -74,6 +74,7 @@ class AuraAgent:
         log_prefix: str = "",
         run_dir_override: Path | None = None,
         cancel_event: threading.Event | None = None,
+        interrupt_event: threading.Event | None = None,
         step_callback: Callable[[str], None] | None = None,
     ) -> None:
         self.config = config
@@ -91,6 +92,7 @@ class AuraAgent:
         self.log_prefix = log_prefix
         self.run_dir_override = run_dir_override
         self.cancel_event = cancel_event
+        self.interrupt_event = interrupt_event
         self.step_callback = step_callback
 
     def _log(self, msg: str) -> None:
@@ -153,11 +155,18 @@ class AuraAgent:
         self._log(f"[i] Transcript: {transcript}")
         return self.run(transcript)
 
-    def run(self, command: str) -> RunSummary:
+    def run(
+        self,
+        command: str,
+        *,
+        initial_completed_steps: list[ActionCommand] | None = None,
+    ) -> RunSummary:
         """Plan all subtasks, execute and validate each one, and replan until complete.
 
         When ``config.max_retries == 0``, retries indefinitely until the task completes
         or the planner explicitly returns ``cannot_complete`` (insufficient info / ambiguous screenshot).
+        If ``interrupt_event`` is set mid-run, exits cleanly with ``interrupted=True`` and all
+        ``completed_steps`` preserved so the executor can preempt and resume later.
         """
         command = command.strip()
         if not command:
@@ -167,12 +176,13 @@ class AuraAgent:
         self._save_text(run_dir, "transcript.txt", command + "\n")
 
         attempts: list[AttemptRecord] = []
-        completed_steps: list[ActionCommand] = []
+        completed_steps: list[ActionCommand] = list(initial_completed_steps) if initial_completed_steps else []
         plan_files: list[str] = []
         failure_context: FailureContext | None = None
         remaining_work: str | None = None
         global_attempt = 0
         success = False
+        interrupted = False
         final_message = ""
 
         failure_rounds = 0
@@ -185,6 +195,10 @@ class AuraAgent:
         while max_rounds is None or round_num < max_rounds:
             if self.cancel_event is not None and self.cancel_event.is_set():
                 final_message = "Stopped by user."
+                break
+            if self.interrupt_event is not None and self.interrupt_event.is_set():
+                interrupted = True
+                final_message = "Paused for mid-execution user modification."
                 break
             round_num += 1
             retry_label = (
@@ -263,6 +277,11 @@ class AuraAgent:
                     for step_idx, step in enumerate(plan.steps, start=1):
                         if self.cancel_event is not None and self.cancel_event.is_set():
                             final_message = "Stopped by user."
+                            aborted = True
+                            break
+                        if self.interrupt_event is not None and self.interrupt_event.is_set():
+                            interrupted = True
+                            final_message = "Paused for mid-execution user modification."
                             aborted = True
                             break
                         # Re-ground on a fresh screenshot before executing a step whose target wasn't visible yet
@@ -534,6 +553,7 @@ class AuraAgent:
         summary = RunSummary(
             transcript=command,
             success=success,
+            interrupted=interrupted,
             completed_steps=completed_steps,
             plan_files=plan_files,
             attempts=attempts,

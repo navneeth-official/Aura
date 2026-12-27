@@ -6,7 +6,7 @@ import queue
 import re
 import threading
 import time
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from aura.audio import record_audio, record_chunk, record_until_silence
 from aura.config import AuraConfig
@@ -14,6 +14,10 @@ from aura.events import AuraUIEvent, EventCallback
 from aura.gemini_client import AuraBrain
 from aura.parallel_executor import ParallelExecutor
 from aura.schemas import RunSummary
+
+if TYPE_CHECKING:
+    from aura.subtitle import SubtitleOverlay
+    from aura.voice_io import AlwaysOnVoiceListener, SpeechOutput
 
 
 def normalize_speech(text: str) -> str:
@@ -388,4 +392,219 @@ def run_voice_session(
                 break
 
     return 0
+
+
+def _join_names(names: list[str]) -> str:
+    cleaned = [n.strip() for n in names if n.strip()]
+    if not cleaned:
+        return ""
+    if len(cleaned) == 1:
+        return cleaned[0]
+    if len(cleaned) == 2:
+        return f"{cleaned[0]} and {cleaned[1]}"
+    if len(cleaned) <= 4:
+        return ", ".join(cleaned[:-1]) + f", and {cleaned[-1]}"
+    return f"{', '.join(cleaned[:3])}, and {len(cleaned) - 3} more"
+
+
+def build_spoken_summary(summary: RunSummary, *, cancelled: bool = False) -> str:
+    """Build a natural, concise TTS summary of executed tasks and ask for follow-up queries."""
+    if cancelled:
+        return "I stopped the current tasks. Is there anything else you'd like me to do?"
+
+    tracks = summary.tracks or []
+    succeeded = [t for t in tracks if t.success]
+    failed = [t for t in tracks if not t.success]
+
+    if summary.success:
+        if succeeded:
+            names = _join_names([t.name for t in succeeded])
+            return f"Done! I completed {names}. Is there anything else you'd like me to do?"
+        return "Done! I completed your request. Is there anything else you'd like me to do?"
+
+    if succeeded and failed:
+        fail_name = failed[0].name
+        return (
+            f"I completed {len(succeeded)} out of {len(tracks)} tasks, "
+            f"but couldn't finish {fail_name}. Would you like me to try again or do something else?"
+        )
+    if failed:
+        return (
+            f"I couldn't complete {failed[0].name}. "
+            "Would you like me to try again or do something else?"
+        )
+    return "I couldn't finish that task. Would you like me to try something else?"
+
+
+def run_continuous_session(
+    config: AuraConfig,
+    brain: AuraBrain,
+    runner: ParallelExecutor,
+    *,
+    listener: AlwaysOnVoiceListener,
+    speaker: SpeechOutput | None = None,
+    subtitles: SubtitleOverlay | None = None,
+    initial_command: str | None = None,
+    on_event: EventCallback | None = None,
+    cancel_event: threading.Event | None = None,
+    exit_event: threading.Event | None = None,
+    text_command_queue: queue.Queue[str] | None = None,
+) -> int:
+    """Hands-free always-on voice session with mid-task recursive interrupts, TTS replies, and desktop subtitles."""
+    wake_label = _format_wake_label(config.wake_word)
+    quit_label = _format_wake_label(config.quit_phrase)
+    pending_command: str | None = initial_command
+
+    def _sub(badge: str, text: str) -> None:
+        if subtitles is not None:
+            try:
+                subtitles.show(badge, text)
+            except Exception:
+                pass
+
+    def _say(text: str) -> None:
+        if speaker is not None:
+            speaker.speak(text, blocking=True)
+        else:
+            _sub("AURA", text)
+
+    def _should_exit() -> bool:
+        return bool(
+            (exit_event is not None and exit_event.is_set())
+            or listener.quit_event.is_set()
+        )
+
+    # Greet user aloud, then start the single-owner background mic listener
+    if pending_command is None and not _should_exit():
+        print(f"[Aura] Always-on voice ready. Speak your first command (say '{wake_label}' anytime, or '{quit_label}' to exit).")
+        _emit(
+            on_event,
+            AuraUIEvent(
+                status="listening",
+                headline="Listening...",
+                detail=f"Always-on mic active · say '{quit_label}' to exit",
+                log_line="Aura woke up with always-on voice listening.",
+            ),
+        )
+        _sub("LISTENING", f"Aura is ready — speak your command (or say '{quit_label}' to exit)")
+        _say("Aura is ready. What would you like me to do?")
+        listener.direct_listen_event.set()
+    listener.start()
+
+    try:
+        while not _should_exit():
+            if pending_command is None:
+                typed_cmd = _pop_typed(text_command_queue)
+                if typed_cmd:
+                    pending_command = typed_cmd
+                else:
+                    try:
+                        pending_command = listener.command_queue.get(timeout=0.25)
+                    except queue.Empty:
+                        continue
+
+            if not pending_command:
+                pending_command = None
+                continue
+
+            if is_quit_command(pending_command, quit_phrase=config.quit_phrase):
+                print("[Aura] Quit command received. Shutting down.")
+                _say("Goodbye! Shutting down Aura.")
+                return 0
+
+            cmd = pending_command
+            pending_command = None
+
+            if cancel_event is not None:
+                cancel_event.clear()
+            if listener.interrupt_queue.empty():
+                listener.interrupt_event.clear()
+
+            print(f"\n[i] Executing command: {cmd}")
+            _sub("YOU", cmd)
+            _emit(
+                on_event,
+                AuraUIEvent(
+                    status="thinking",
+                    headline="Planning...",
+                    detail="Breaking your request into ordered tasks",
+                    transcript=cmd,
+                    tracks=[],
+                    log_line=f"Command: {cmd}",
+                ),
+            )
+
+            listener.executing_event.set()
+            summary: RunSummary | None = None
+            errored: str | None = None
+            was_cancelled = False
+            try:
+                summary = runner.run(cmd)
+                _print_summary(summary)
+                was_cancelled = bool(cancel_event is not None and cancel_event.is_set())
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                errored = f"{type(exc).__name__}: {exc}"
+                print(f"\n[Aura] Error while executing command (staying alive): {errored}")
+                _emit(
+                    on_event,
+                    AuraUIEvent(
+                        status="error",
+                        headline="Error",
+                        detail=errored[:180],
+                        log_line=f"Error: {errored}",
+                    ),
+                )
+            finally:
+                listener.executing_event.clear()
+                if cancel_event is not None:
+                    cancel_event.clear()
+
+            if _should_exit():
+                _say("Goodbye! Shutting down Aura.")
+                return 0
+
+            if errored is not None:
+                _say("I hit an error while running that task. Is there anything else you'd like me to try?")
+            elif summary is not None:
+                spoken = build_spoken_summary(summary, cancelled=was_cancelled)
+                _emit(
+                    on_event,
+                    AuraUIEvent(
+                        status="stopped" if was_cancelled else ("done" if summary.success else "error"),
+                        headline="Stopped" if was_cancelled else ("Done" if summary.success else "Needs attention"),
+                        detail=summary.final_message,
+                        transcript=cmd,
+                        log_line=summary.final_message,
+                    ),
+                )
+                _say(spoken)
+
+            if _should_exit():
+                _say("Goodbye! Shutting down Aura.")
+                return 0
+
+            # Briefly allow a direct spoken answer to "Is there anything else...?" without repeating "Hey Aura"
+            listener.direct_listen_event.set()
+            print(
+                f"\n[Aura] Listening — answer directly or say '{wake_label}' anytime, "
+                f"or '{quit_label}' to exit."
+            )
+            _emit(
+                on_event,
+                AuraUIEvent(
+                    status="sleeping",
+                    headline=f"Say '{wake_label}'",
+                    detail="Always-on mic ready for your next command",
+                    log_line=f"Ready. Say '{wake_label}' for your next command.",
+                ),
+            )
+            _sub("SLEEPING", f"Say '{wake_label}' for your next command (or '{quit_label}' to exit)")
+    finally:
+        listener.executing_event.clear()
+        listener.stop()
+
+    return 0
+
 

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import queue
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -32,14 +34,29 @@ from aura.window_manager import (
 )
 
 
+@dataclass
+class _TaskFrame:
+    """Single activation frame on Aura's explicit recursive task call stack."""
+
+    track: TaskTrack
+    completed_steps: list[ActionCommand] = field(default_factory=list)
+    attempts: list[AttemptRecord] = field(default_factory=list)
+    depth: int = 0
+    is_interrupt: bool = False
+    parent_track_id: str | None = None
+
+
 class ParallelExecutor:
     """Decomposes a voice query into ordered task tracks and executes them.
 
     In the default ``sequential`` mode:
     - Completes ONE task/app 100% before starting the next (zero mixing/interleaving).
+    - Supports recursive mid-execution interrupts ('Hey Aura, ...') via an explicit LIFO
+      call stack: modifies pending tasks in place so old goals never run, OR preempts the
+      active task to run urgent modification(s) immediately (even nested interrupts inside
+      interrupts!) before popping back and resuming the interrupted task right where it left off.
     - Expands only the active task's app window to fill the usable screen during that task.
     - Minimizes/hides the app window once its task finishes so no two windows compete.
-    - Stops immediately without skipping ahead if a task cannot complete.
     - After ALL tasks finish, restores/un-minimizes every task app and tiles them side-by-side
       so the user can confirm every task at a glance without reopening each app.
 
@@ -58,7 +75,11 @@ class ParallelExecutor:
         minimize_windows_fn: Callable[[str], list[str]] | None = None,
         restore_and_tile_fn: Callable[[list[str], str], int] | None = None,
         cancel_event: threading.Event | None = None,
+        interrupt_queue: queue.Queue[str] | None = None,
+        interrupt_event: threading.Event | None = None,
         on_event: EventCallback | None = None,
+        subtitle_fn: Callable[[str, str], None] | None = None,
+        speak_fn: Callable[[str], None] | None = None,
     ) -> None:
         self.config = config
         self.brain = brain
@@ -81,7 +102,11 @@ class ParallelExecutor:
             lambda apps, reason="": restore_and_tile_windows(config, apps or None, reason=reason)
         )
         self.cancel_event = cancel_event
+        self.interrupt_queue = interrupt_queue
+        self.interrupt_event = interrupt_event
         self.on_event = on_event
+        self.subtitle_fn = subtitle_fn
+        self.speak_fn = speak_fn
 
     def _emit_event(self, event: AuraUIEvent) -> None:
         if self.on_event is None:
@@ -90,6 +115,22 @@ class ParallelExecutor:
             self.on_event(event)
         except Exception:
             pass
+
+    def _sub(self, speaker: str, text: str) -> None:
+        if self.subtitle_fn is not None:
+            try:
+                self.subtitle_fn(speaker, text)
+            except Exception:
+                pass
+
+    def _speak(self, text: str) -> None:
+        if self.speak_fn is not None:
+            try:
+                self.speak_fn(text)
+            except Exception:
+                pass
+        else:
+            self._sub("AURA", text)
 
     def _create_run_dir(self) -> Path | None:
         if not self.config.save_artifacts:
@@ -114,6 +155,20 @@ class ParallelExecutor:
         print(f"[i] Transcript: {transcript}")
         return self.run(transcript)
 
+    def _drain_interrupts(self) -> list[str]:
+        items: list[str] = []
+        if self.interrupt_queue is not None:
+            while True:
+                try:
+                    msg = self.interrupt_queue.get_nowait().strip()
+                    if msg:
+                        items.append(msg)
+                except queue.Empty:
+                    break
+        if self.interrupt_event is not None:
+            self.interrupt_event.clear()
+        return items
+
     def _run_track(
         self,
         track: TaskTrack,
@@ -126,7 +181,9 @@ class ParallelExecutor:
         label_prefix: str = "",
         use_track_subdir: bool = False,
         step_callback: Callable[[str], None] | None = None,
-    ) -> TrackSummary:
+        initial_completed_steps: list[ActionCommand] | None = None,
+        use_interrupt: bool = False,
+    ) -> tuple[TrackSummary, bool]:
         track_dir = (run_dir / "tracks" / track.track_id) if (run_dir is not None and use_track_subdir) else run_dir
         agent = AuraAgent(
             config=self.config,
@@ -141,10 +198,14 @@ class ParallelExecutor:
             log_prefix=label_prefix,
             run_dir_override=track_dir,
             cancel_event=self.cancel_event,
+            interrupt_event=self.interrupt_event if use_interrupt else None,
             step_callback=step_callback,
         )
-        summary = agent.run(track.goal)
-        return TrackSummary(
+        summary = agent.run(
+            track.goal,
+            initial_completed_steps=initial_completed_steps,
+        )
+        track_summary = TrackSummary(
             track_id=track.track_id,
             name=track.name,
             goal=track.goal,
@@ -154,6 +215,139 @@ class ParallelExecutor:
             final_message=summary.final_message,
             run_dir=summary.run_dir,
         )
+        return track_summary, summary.interrupted
+
+    def _apply_interrupt_utterances(
+        self,
+        utterances: list[str],
+        current_frame: _TaskFrame,
+        stack: list[_TaskFrame],
+        pending_original: list[TaskTrack],
+        completed_tracks: list[TaskTrack],
+        interrupt_counter: list[int],
+    ) -> None:
+        """Route one or more queued modification utterances onto the live LIFO task stack."""
+        working_current: _TaskFrame | None = current_frame
+        for utterance in utterances:
+            interrupt_counter[0] += 1
+            int_num = interrupt_counter[0]
+            self._sub("INTERRUPT", utterance)
+            print(f"\n[interrupt #{int_num}] Routing mid-execution modification: {utterance}")
+
+            active_track = working_current.track if working_current is not None else (
+                stack[-1].track if stack else TaskTrack(
+                    track_id="idle", name="Current", goal="None", reasoning="No active frame"
+                )
+            )
+            active_steps = working_current.completed_steps if working_current is not None else []
+            suspended_tracks = [f.track for f in reversed(stack)]
+
+            shot = self.screenshot_fn()
+            decision = self.brain.plan_interrupt(
+                shot,
+                utterance,
+                active_track=active_track,
+                active_completed_steps=active_steps,
+                stack_frames=suspended_tracks,
+                pending_tracks=list(pending_original),
+                completed_tracks=list(completed_tracks),
+            )
+            print(f"[interrupt #{int_num}] {decision.reply_text}")
+            self._speak(decision.reply_text)
+
+            # 1. Drop cancelled pending/suspended/active tracks
+            if decision.cancelled_track_ids:
+                cancelled_set = set(decision.cancelled_track_ids)
+                pending_original[:] = [t for t in pending_original if t.track_id not in cancelled_set]
+                stack[:] = [f for f in stack if f.track.track_id not in cancelled_set]
+                if working_current is not None and working_current.track.track_id in cancelled_set:
+                    working_current = None
+                print(f"[interrupt #{int_num}] Cancelled task(s): {', '.join(decision.cancelled_track_ids)}")
+
+            # 2. Rewrite pending / suspended / active tracks in place so old goals never execute
+            for upd in decision.updated_tracks:
+                updated = False
+                for i, pending in enumerate(pending_original):
+                    if pending.track_id == upd.track_id:
+                        pending_original[i] = TaskTrack(
+                            track_id=pending.track_id,
+                            name=pending.name,
+                            goal=upd.new_goal,
+                            depends_on=pending.depends_on,
+                            reasoning=upd.reasoning or pending.reasoning,
+                        )
+                        print(f"[interrupt #{int_num}] Updated pending {pending.track_id} ({pending.name}) -> {upd.new_goal}")
+                        updated = True
+                        break
+                if updated:
+                    continue
+                if working_current is not None and working_current.track.track_id == upd.track_id:
+                    working_current.track = TaskTrack(
+                        track_id=working_current.track.track_id,
+                        name=working_current.track.name,
+                        goal=upd.new_goal,
+                        depends_on=working_current.track.depends_on,
+                        reasoning=upd.reasoning or working_current.track.reasoning,
+                    )
+                    print(f"[interrupt #{int_num}] Updated active {working_current.track.track_id} ({working_current.track.name}) -> {upd.new_goal}")
+                    continue
+                for sf in stack:
+                    if sf.track.track_id == upd.track_id:
+                        sf.track = TaskTrack(
+                            track_id=sf.track.track_id,
+                            name=sf.track.name,
+                            goal=upd.new_goal,
+                            depends_on=sf.track.depends_on,
+                            reasoning=upd.reasoning or sf.track.reasoning,
+                        )
+                        print(f"[interrupt #{int_num}] Updated suspended {sf.track.track_id} ({sf.track.name}) -> {upd.new_goal}")
+                        break
+
+            # 3. Suspend/resume or replace the currently active frame
+            base_depth = working_current.depth if working_current is not None else 0
+            parent_id = working_current.track.track_id if working_current is not None else None
+            if working_current is not None:
+                if decision.resume_current:
+                    if decision.resume_goal_override:
+                        working_current.track = TaskTrack(
+                            track_id=working_current.track.track_id,
+                            name=working_current.track.name,
+                            goal=decision.resume_goal_override,
+                            depends_on=working_current.track.depends_on,
+                            reasoning=working_current.track.reasoning,
+                        )
+                    stack.append(working_current)
+                    print(
+                        f"[interrupt #{int_num}] Saved '{working_current.track.name}' on stack "
+                        f"(depth {working_current.depth}, {len(working_current.completed_steps)} step(s) done) to resume after modification."
+                    )
+                else:
+                    print(f"[interrupt #{int_num}] Replacing active task '{working_current.track.name}'.")
+                working_current = None
+
+            # 4. Push urgent/preempt tasks in reverse order so preempt_tasks[0] runs FIRST
+            if decision.preempt_tasks:
+                for sub_idx, ptask in reversed(list(enumerate(decision.preempt_tasks, start=1))):
+                    new_id = f"int_{int_num}_{sub_idx}"
+                    stack.append(
+                        _TaskFrame(
+                            track=TaskTrack(
+                                track_id=new_id,
+                                name=ptask.name,
+                                goal=ptask.goal,
+                                depends_on=[],
+                                reasoning=ptask.reasoning or f"Mid-execution interrupt #{int_num}",
+                            ),
+                            depth=base_depth + 1,
+                            is_interrupt=True,
+                            parent_track_id=parent_id,
+                        )
+                    )
+                names = ", ".join(t.name for t in decision.preempt_tasks)
+                print(
+                    f"[interrupt #{int_num}] Pushed {len(decision.preempt_tasks)} urgent task(s) "
+                    f"at stack depth {base_depth + 1}: {names}"
+                )
 
     def _run_sequential(
         self,
@@ -170,10 +364,16 @@ class ParallelExecutor:
         ordered_tracks: list[TrackSummary] = []
         all_completed: list[ActionCommand] = []
         all_attempts: list[AttemptRecord] = []
+        completed_track_objs: list[TaskTrack] = []
         touched_apps: list[str] = []
         seen_apps: set[str] = set()
         failed_at: TrackSummary | None = None
         cancelled = False
+        interrupt_counter = [0]
+
+        pending_original: list[TaskTrack] = list(tracks)
+        stack: list[_TaskFrame] = []
+        orig_index_by_id = {t.track_id: i for i, t in enumerate(tracks)}
 
         progress: list[TrackProgressItem] = [
             TrackProgressItem(track_id=t.track_id, name=t.name, status="pending")
@@ -188,65 +388,108 @@ class ParallelExecutor:
                 tracks=list(progress),
             )
         )
+        if tracks:
+            self._sub("TASK", f"1/{total} · {tracks[0].name}: {tracks[0].goal[:80]}")
 
-        for idx, track in enumerate(tracks, start=1):
+        while stack or pending_original:
             if self.cancel_event is not None and self.cancel_event.is_set():
                 cancelled = True
-                ordered_tracks.append(
-                    TrackSummary(
-                        track_id=track.track_id,
-                        name=track.name,
-                        goal=track.goal,
-                        success=False,
-                        final_message="Stopped by user.",
+                remaining_tracks = [f.track for f in reversed(stack)] + pending_original
+                for rem in remaining_tracks:
+                    ordered_tracks.append(
+                        TrackSummary(
+                            track_id=rem.track_id,
+                            name=rem.name,
+                            goal=rem.goal,
+                            success=False,
+                            final_message="Stopped by user.",
+                        )
                     )
-                )
-                continue
+                break
 
             if failed_at is not None:
-                ordered_tracks.append(
-                    TrackSummary(
-                        track_id=track.track_id,
-                        name=track.name,
-                        goal=track.goal,
-                        success=False,
-                        final_message=(
-                            f"Not started because previous task {failed_at.track_id} ({failed_at.name}) "
-                            "did not complete."
-                        ),
+                remaining_tracks = [f.track for f in reversed(stack)] + pending_original
+                for rem in remaining_tracks:
+                    ordered_tracks.append(
+                        TrackSummary(
+                            track_id=rem.track_id,
+                            name=rem.name,
+                            goal=rem.goal,
+                            success=False,
+                            final_message=(
+                                f"Not started because previous task {failed_at.track_id} ({failed_at.name}) "
+                                "did not complete."
+                            ),
+                        )
                     )
+                break
+
+            if not stack:
+                next_orig = pending_original.pop(0)
+                stack.append(_TaskFrame(track=next_orig, depth=0, is_interrupt=False))
+
+            frame = stack.pop()
+
+            # Check if a mid-execution interrupt arrived right BEFORE starting this frame
+            # (allows modifying an unstarted task before it even opens!)
+            pre_interrupts = self._drain_interrupts()
+            if pre_interrupts:
+                self._apply_interrupt_utterances(
+                    pre_interrupts,
+                    frame,
+                    stack,
+                    pending_original,
+                    completed_track_objs,
+                    interrupt_counter,
                 )
                 continue
 
-            progress[idx - 1] = TrackProgressItem(track_id=track.track_id, name=track.name, status="active")
+            track = frame.track
+            orig_idx = orig_index_by_id.get(track.track_id)
+            if orig_idx is not None:
+                progress[orig_idx] = TrackProgressItem(track_id=track.track_id, name=track.name, status="active")
+
+            depth_tag = f" [depth {frame.depth}]" if frame.depth > 0 else ""
+            resumed_tag = f" (resuming, {len(frame.completed_steps)} step(s) done)" if frame.completed_steps else ""
+            headline = (
+                f"Interrupt{depth_tag} · {track.name}"
+                if frame.is_interrupt
+                else f"Task {(orig_idx + 1) if orig_idx is not None else '?'}/{total} · {track.name}"
+            )
             self._emit_event(
                 AuraUIEvent(
                     status="working",
-                    headline=f"Task {idx}/{total} · {track.name}",
+                    headline=headline,
                     detail=track.goal[:96],
                     transcript=command,
                     tracks=list(progress),
-                    log_line=f"Starting task {idx}/{total}: {track.name}",
+                    log_line=f"Starting {headline}{resumed_tag}",
                 )
             )
+            self._sub("INTERRUPT" if frame.is_interrupt else "TASK", f"{headline}: {track.goal[:90]}")
 
-            print(f"\n[sequential] === Task {idx}/{total}: {track.track_id} ({track.name}) ===")
+            print(f"\n[sequential] === {headline}{resumed_tag} ===")
             print(f"[sequential] Goal: {track.goal}")
 
-            def _on_step(step_text: str, _idx: int = idx, _name: str = track.name) -> None:
+            def _on_step(step_text: str, _hl: str = headline, _name: str = track.name) -> None:
                 self._emit_event(
                     AuraUIEvent(
                         status="working",
-                        headline=f"Task {_idx}/{total} · {_name}",
+                        headline=_hl,
                         detail=step_text[:96],
                         transcript=command,
                         tracks=list(progress),
                         log_line=f"[{_name}] {step_text}",
                     )
                 )
+                self._sub("TASK", f"{_name} · {step_text[:90]}")
 
-            prefix = f"[task {idx}/{total} | {track.name}]" if total > 1 else ""
-            res = self._run_track(
+            prefix = (
+                f"[int depth={frame.depth} | {track.name}]"
+                if frame.is_interrupt
+                else (f"[task {(orig_idx or 0) + 1}/{total} | {track.name}]" if total > 1 else "")
+            )
+            res, was_interrupted = self._run_track(
                 track,
                 run_dir,
                 input_lock=None,
@@ -254,27 +497,59 @@ class ParallelExecutor:
                 assigned_zone=None,
                 window_fn=self.maximize_window_fn,
                 label_prefix=prefix,
-                use_track_subdir=total > 1,
+                use_track_subdir=total > 1 or frame.is_interrupt,
                 step_callback=_on_step,
+                initial_completed_steps=frame.completed_steps or None,
+                use_interrupt=True,
             )
+
+            if was_interrupted:
+                frame.completed_steps = list(res.completed_steps)
+                frame.attempts.extend(res.attempts)
+                # Minimize the current app briefly before switching to an urgent modification
+                minimized = self.minimize_windows_fn(f"paused {track.track_id} ({track.name})")
+                for app_name in minimized:
+                    if app_name not in seen_apps:
+                        seen_apps.add(app_name)
+                        touched_apps.append(app_name)
+
+                mid_interrupts = self._drain_interrupts()
+                if mid_interrupts:
+                    self._apply_interrupt_utterances(
+                        mid_interrupts,
+                        frame,
+                        stack,
+                        pending_original,
+                        completed_track_objs,
+                        interrupt_counter,
+                    )
+                else:
+                    # Spurious interrupt signal with empty queue -> resume cleanly
+                    stack.append(frame)
+                continue
+
+            if frame.attempts:
+                merged_attempts = frame.attempts + res.attempts
+                res = res.model_copy(update={"attempts": merged_attempts})
             ordered_tracks.append(res)
             all_completed.extend(res.completed_steps)
             all_attempts.extend(res.attempts)
 
             print(
-                f"[sequential] Finished task {idx}/{total}: {res.track_id} ({res.name}) "
+                f"[sequential] Finished {headline}: {res.track_id} ({res.name}) "
                 f"success={res.success}: {res.final_message}"
             )
 
-            progress[idx - 1] = TrackProgressItem(
-                track_id=track.track_id,
-                name=track.name,
-                status="done" if res.success else "failed",
-            )
+            if orig_idx is not None:
+                progress[orig_idx] = TrackProgressItem(
+                    track_id=track.track_id,
+                    name=track.name,
+                    status="done" if res.success else "failed",
+                )
             self._emit_event(
                 AuraUIEvent(
                     status="working" if res.success else "stopped" if (self.cancel_event and self.cancel_event.is_set()) else "error",
-                    headline=f"Task {idx}/{total} · {track.name}",
+                    headline=headline,
                     detail=res.final_message[:96],
                     transcript=command,
                     tracks=list(progress),
@@ -294,7 +569,9 @@ class ParallelExecutor:
                     seen_apps.add(app_name)
                     touched_apps.append(app_name)
 
-            if not res.success:
+            if res.success:
+                completed_track_objs.append(track)
+            else:
                 failed_at = res
                 print(
                     f"[sequential] Stopping before remaining tasks because {res.track_id} ({res.name}) "
@@ -303,9 +580,10 @@ class ParallelExecutor:
 
         all_ok = (not cancelled) and all(ts.success for ts in ordered_tracks)
         succeeded_count = sum(1 for ts in ordered_tracks if ts.success)
+        final_total = len(ordered_tracks) or total
 
         # After ALL tasks complete, restore every task window and tile them for one-glance confirmation
-        if all_ok and total > 0:
+        if all_ok and final_total > 0:
             print("\n[window] All tasks completed! Restoring and arranging all windows for final review...")
             self._emit_event(
                 AuraUIEvent(
@@ -316,18 +594,19 @@ class ParallelExecutor:
                     tracks=list(progress),
                 )
             )
+            self._sub("TASK", "Arranging all completed windows side-by-side...")
             self.restore_and_tile_fn(touched_apps, "final overview of all completed tasks")
 
         if cancelled:
-            final_message = f"Stopped by user after {succeeded_count}/{total} task(s)."
+            final_message = f"Stopped by user after {succeeded_count}/{final_total} task(s)."
         elif all_ok:
             final_message = (
-                f"Successfully completed all {total}/{total} sequential task(s) "
+                f"Successfully completed all {final_total}/{final_total} sequential task(s) "
                 f"({len(all_completed)} total subtask(s))."
             )
         else:
             final_message = (
-                f"Incomplete — {succeeded_count}/{total} task(s) completed sequentially. "
+                f"Incomplete — {succeeded_count}/{final_total} task(s) completed sequentially. "
                 + (
                     f"Stopped at {failed_at.track_id} ({failed_at.name}): {failed_at.final_message}"
                     if failed_at is not None
@@ -415,7 +694,7 @@ class ParallelExecutor:
 
         # Single-track fast path (AuraAgent already runs goal_check internally)
         if not is_parallel:
-            track_summary = self._run_track(tracks[0], run_dir, None, None)
+            track_summary, _ = self._run_track(tracks[0], run_dir, None, None)
             summary = RunSummary(
                 transcript=command,
                 success=track_summary.success,
@@ -436,6 +715,18 @@ class ParallelExecutor:
         pending: dict[str, TaskTrack] = {t.track_id: t for t in tracks}
         results: dict[str, TrackSummary] = {}
         running: dict[Future[TrackSummary], str] = {}
+
+        def _run_parallel_summary(t: TaskTrack, zone: NormalizedBox | None) -> TrackSummary:
+            ts, _ = self._run_track(
+                t,
+                run_dir,
+                input_lock,
+                screen_state,
+                assigned_zone=zone,
+                label_prefix=f"[{t.track_id} | {t.name}]",
+                use_track_subdir=True,
+            )
+            return ts
 
         with ThreadPoolExecutor(max_workers=len(tracks)) as pool:
             while pending or running:
@@ -463,16 +754,7 @@ class ParallelExecutor:
                         )
                         continue
                     print(f"[parallel] Launching {track.track_id} ({track.name})...")
-                    fut = pool.submit(
-                        self._run_track,
-                        track,
-                        run_dir,
-                        input_lock,
-                        screen_state,
-                        assigned_zone=zone_by_track.get(tid),
-                        label_prefix=f"[{track.track_id} | {track.name}]",
-                        use_track_subdir=True,
-                    )
+                    fut = pool.submit(_run_parallel_summary, track, zone_by_track.get(tid))
                     running[fut] = tid
 
                 if running:
@@ -531,7 +813,7 @@ class ParallelExecutor:
                     depends_on=[],
                     reasoning="Follow-up track spawned by final global goal audit.",
                 )
-                followup_summary = self._run_track(
+                followup_summary, _ = self._run_track(
                     followup_track,
                     run_dir,
                     input_lock,
