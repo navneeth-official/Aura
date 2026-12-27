@@ -334,8 +334,100 @@ class AuraBrain(Protocol):
     ) -> InterruptDecision: ...
 
 
+def is_quota_error(exc: Exception) -> bool:
+    """Return True for per-key/per-project rate limit or quota exhaustion errors (429)."""
+    status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and status_code == 429:
+        return True
+    text = str(exc)
+    if "429" in text:
+        return True
+    lower = text.lower()
+    return any(m in lower for m in ("resource_exhausted", "quota", "rate limit"))
+
+
+def is_auth_key_error(exc: Exception) -> bool:
+    """Return True when a specific API key appears invalid, expired, or unauthorized."""
+    status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and status_code in (401, 403):
+        return True
+    lower = str(exc).lower()
+    return any(
+        m in lower
+        for m in ("api_key_invalid", "api key not valid", "unauthenticated", "permission_denied")
+    )
+
+
+class _KeyPool:
+    """Thread-safe round-robin pool of Gemini SDK clients with per-key cooldowns and failover."""
+
+    def __init__(
+        self,
+        entries: list[tuple[str, object]],
+        *,
+        quota_cooldown_seconds: float = 60.0,
+        transient_cooldown_seconds: float = 10.0,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if not entries:
+            raise ValueError("API key pool must contain at least one client.")
+        self._entries = list(entries)
+        self._quota_cooldown = max(1.0, quota_cooldown_seconds)
+        self._transient_cooldown = max(1.0, min(transient_cooldown_seconds, self._quota_cooldown))
+        self._clock = clock_fn
+        self._lock = threading.Lock()
+        self._next_idx = 0
+        self._cooldown_until: list[float] = [0.0] * len(entries)
+        self._disabled: list[bool] = [False] * len(entries)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def pick(self) -> tuple[int, str, object, float]:
+        """Select the next healthy key in round-robin order (or soonest-recovering key + wait seconds)."""
+        with self._lock:
+            now = self._clock()
+            n = len(self._entries)
+            for offset in range(n):
+                idx = (self._next_idx + offset) % n
+                if not self._disabled[idx] and self._cooldown_until[idx] <= now:
+                    self._next_idx = (idx + 1) % n
+                    label, client = self._entries[idx]
+                    return idx, label, client, 0.0
+
+            # All enabled keys are on cooldown -> pick the one expiring soonest
+            enabled = [i for i in range(n) if not self._disabled[i]]
+            if not enabled:
+                raise RuntimeError("All configured Gemini API keys failed authentication/authorization.")
+            soonest = min(enabled, key=lambda i: self._cooldown_until[i])
+            self._next_idx = (soonest + 1) % n
+            wait = max(0.0, self._cooldown_until[soonest] - now)
+            label, client = self._entries[soonest]
+            return soonest, label, client, wait
+
+    def has_healthy_alternative(self, exclude_idx: int) -> bool:
+        with self._lock:
+            now = self._clock()
+            return any(
+                i != exclude_idx and not self._disabled[i] and self._cooldown_until[i] <= now
+                for i in range(len(self._entries))
+            )
+
+    def mark_transient(self, idx: int, exc: Exception) -> float:
+        cooldown = self._quota_cooldown if is_quota_error(exc) else self._transient_cooldown
+        with self._lock:
+            self._cooldown_until[idx] = self._clock() + cooldown
+        return cooldown
+
+    def disable(self, idx: int) -> bool:
+        """Disable a permanently invalid key. Returns True if another key remains enabled."""
+        with self._lock:
+            self._disabled[idx] = True
+            return any(not d for d in self._disabled)
+
+
 class GeminiClient:
-    """Calls Google AI Studio free-tier models via the official google-genai SDK."""
+    """Calls Google AI Studio free-tier models via the official google-genai SDK with multi-key rotation."""
 
     def __init__(
         self,
@@ -348,11 +440,36 @@ class GeminiClient:
         self.config = config
         self._sleep_fn = sleep_fn
         self._api_semaphore = threading.Semaphore(max(1, config.api_concurrency_limit))
-        self._transcribe_client = genai.Client(
-            api_key=config.transcribe_api_key,
-            http_options={"api_version": "v1beta"},
+
+        t_keys = config.effective_transcribe_keys()
+        v_keys = config.effective_vision_keys()
+
+        self._transcribe_pool = _KeyPool(
+            [
+                (
+                    f"transcribe_key#{i}",
+                    genai.Client(api_key=k, http_options={"api_version": "v1beta"}),
+                )
+                for i, k in enumerate(t_keys, start=1)
+            ],
+            quota_cooldown_seconds=config.api_key_cooldown_seconds,
         )
-        self._vision_client = genai.Client(api_key=config.vision_api_key)
+        self._vision_pool = _KeyPool(
+            [
+                (f"vision_key#{i}", genai.Client(api_key=k))
+                for i, k in enumerate(v_keys, start=1)
+            ],
+            quota_cooldown_seconds=config.api_key_cooldown_seconds,
+        )
+        # Keep primary client attributes for backwards compatibility
+        self._transcribe_client = self._transcribe_pool._entries[0][1]
+        self._vision_client = self._vision_pool._entries[0][1]
+
+        if len(v_keys) > 1 or len(t_keys) > 1:
+            print(
+                f"[gemini] API key rotation active: {len(t_keys)} transcribe key(s), "
+                f"{len(v_keys)} vision key(s) (cooldown={config.api_key_cooldown_seconds:.0f}s on 429)."
+            )
 
     def _call_with_retry(self, label: str, fn: Callable[[], R]) -> R:
         """Retry transient API failures (e.g. 503 UNAVAILABLE / 429) with exponential backoff."""
@@ -381,6 +498,61 @@ class GeminiClient:
                 )
                 print(
                     f"[gemini] {label} hit temporary error (retry {attempt}): "
+                    f"{type(exc).__name__}: {str(exc)[:180]}"
+                )
+                print(f"[gemini] Waiting {wait_seconds:.1f}s before retrying {label}...")
+                self._sleep_fn(wait_seconds)
+
+    def _call_with_pool(self, label: str, pool: _KeyPool, fn: Callable[[object], R]) -> R:
+        """Call Gemini using the next healthy key in `pool`, failing over immediately on 429/503."""
+        semaphore = getattr(self, "_api_semaphore", None)
+        attempt = 0
+        while True:
+            attempt += 1
+            idx, key_label, client, cooldown_wait = pool.pick()
+            if cooldown_wait > 0:
+                capped_wait = min(self.config.api_retry_max_wait_seconds, cooldown_wait)
+                print(
+                    f"[gemini] All keys cooling down; waiting {capped_wait:.1f}s for {key_label} before retrying {label}..."
+                )
+                self._sleep_fn(capped_wait)
+            try:
+                if semaphore is not None:
+                    with semaphore:
+                        return fn(client)
+                return fn(client)
+            except Exception as exc:
+                if is_auth_key_error(exc) and pool.disable(idx):
+                    print(
+                        f"[gemini] {label} rejected {key_label} (auth/invalid key); "
+                        "disabling it for this session and switching to next key..."
+                    )
+                    continue
+                if not is_transient_api_error(exc):
+                    raise
+                if self.config.api_max_retries > 0 and attempt > self.config.api_max_retries:
+                    raise
+
+                cooldown = pool.mark_transient(idx, exc)
+                if pool.has_healthy_alternative(idx):
+                    kind = "quota/429" if is_quota_error(exc) else "temporary error"
+                    print(
+                        f"[gemini] {label} hit {kind} on {key_label} "
+                        f"(cooling down {cooldown:.0f}s); switching immediately to next key..."
+                    )
+                    continue
+
+                exp = min(max(0, attempt - len(pool)), 6)
+                base_wait = min(
+                    self.config.api_retry_max_wait_seconds,
+                    self.config.api_retry_base_seconds * (2 ** exp),
+                )
+                wait_seconds = min(
+                    self.config.api_retry_max_wait_seconds,
+                    base_wait + random.uniform(0.0, 1.0),
+                )
+                print(
+                    f"[gemini] {label} hit temporary error on {key_label} (retry {attempt}): "
                     f"{type(exc).__name__}: {str(exc)[:180]}"
                 )
                 print(f"[gemini] Waiting {wait_seconds:.1f}s before retrying {label}...")
@@ -418,16 +590,16 @@ class GeminiClient:
         if model.startswith("gemini-transcribe"):
             suffix = _MIME_TO_SUFFIX.get(mime_type, ".wav")
 
-            def _do_transcribe() -> str:
+            def _do_transcribe(client) -> str:  # type: ignore[no-untyped-def]
                 uploaded_name: str | None = None
                 with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
                     tmp.write(audio_bytes)
                     tmp_path = Path(tmp.name)
 
                 try:
-                    audio_file = self._transcribe_client.files.upload(file=str(tmp_path))
+                    audio_file = client.files.upload(file=str(tmp_path))
                     uploaded_name = getattr(audio_file, "name", None)
-                    interaction = self._transcribe_client.interactions.create(
+                    interaction = client.interactions.create(
                         model=model,
                         input=[
                             {
@@ -447,11 +619,11 @@ class GeminiClient:
                     tmp_path.unlink(missing_ok=True)
                     if uploaded_name:
                         try:
-                            self._transcribe_client.files.delete(name=uploaded_name)
+                            client.files.delete(name=uploaded_name)
                         except Exception:
                             pass
 
-            transcript = self._call_with_retry("transcribe_audio", _do_transcribe)
+            transcript = self._call_with_pool("transcribe_audio", self._transcribe_pool, _do_transcribe)
             if not transcript:
                 return ""
             return transcript
@@ -459,8 +631,8 @@ class GeminiClient:
         # Multimodal fallback (e.g., gemini-3.5-flash-lite or gemini-3.8-flash)
         from google.genai import types
 
-        def _do_fallback() -> str:
-            response = self._transcribe_client.models.generate_content(
+        def _do_fallback(client) -> str:  # type: ignore[no-untyped-def]
+            response = client.models.generate_content(
                 model=model,
                 contents=[
                     types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
@@ -473,7 +645,7 @@ class GeminiClient:
             )
             return (response.text or "").strip()
 
-        return self._call_with_retry("transcribe_audio", _do_fallback)
+        return self._call_with_pool("transcribe_audio", self._transcribe_pool, _do_fallback)
 
     def analyze_and_decompose(
         self,
@@ -483,8 +655,8 @@ class GeminiClient:
         """Analyze the user query and split independent workflows into parallelizable tracks."""
         from google.genai import types
 
-        def _do_analyze() -> TaskDecomposition:
-            response = self._vision_client.models.generate_content(
+        def _do_analyze(client) -> TaskDecomposition:  # type: ignore[no-untyped-def]
+            response = client.models.generate_content(
                 model=self.config.vision_model,
                 contents=[
                     types.Part.from_bytes(data=screenshot.png_bytes, mime_type=screenshot.mime_type),
@@ -498,7 +670,7 @@ class GeminiClient:
             )
             return self._parse_structured(response.text, TaskDecomposition)
 
-        return self._call_with_retry("analyze_and_decompose", _do_analyze)
+        return self._call_with_pool("analyze_and_decompose", self._vision_pool, _do_analyze)
 
     def plan_actions(
         self,
@@ -561,8 +733,8 @@ class GeminiClient:
                 f"Unexecuted remaining subtasks from previous plan:\n{remaining_json}"
             )
 
-        def _do_plan() -> ActionPlan:
-            response = self._vision_client.models.generate_content(
+        def _do_plan(client) -> ActionPlan:  # type: ignore[no-untyped-def]
+            response = client.models.generate_content(
                 model=self.config.vision_model,
                 contents=[
                     types.Part.from_bytes(data=screenshot.png_bytes, mime_type=screenshot.mime_type),
@@ -576,7 +748,7 @@ class GeminiClient:
             )
             return self._parse_structured(response.text, ActionPlan)
 
-        return self._call_with_retry("plan_actions", _do_plan)
+        return self._call_with_pool("plan_actions", self._vision_pool, _do_plan)
 
     def validate_action(
         self,
@@ -597,8 +769,8 @@ class GeminiClient:
             else "Pixel diff check: BEFORE and AFTER screenshots differ (remember: IGNORE any terminal log window!)."
         )
 
-        def _do_validate() -> ValidationResult:
-            response = self._vision_client.models.generate_content(
+        def _do_validate(client) -> ValidationResult:  # type: ignore[no-untyped-def]
+            response = client.models.generate_content(
                 model=self.config.validation_model,
                 contents=[
                     f"Assigned goal (context only): {command}",
@@ -618,7 +790,7 @@ class GeminiClient:
             )
             return self._parse_structured(response.text, ValidationResult)
 
-        return self._call_with_retry("validate_action", _do_validate)
+        return self._call_with_pool("validate_action", self._vision_pool, _do_validate)
 
     def check_goal_complete(
         self,
@@ -634,8 +806,8 @@ class GeminiClient:
             indent=2,
         )
 
-        def _do_check() -> GoalCheckResult:
-            response = self._vision_client.models.generate_content(
+        def _do_check(client) -> GoalCheckResult:  # type: ignore[no-untyped-def]
+            response = client.models.generate_content(
                 model=self.config.validation_model,
                 contents=[
                     f"FULL assigned goal: {command}",
@@ -651,7 +823,7 @@ class GeminiClient:
             )
             return self._parse_structured(response.text, GoalCheckResult)
 
-        return self._call_with_retry("check_goal_complete", _do_check)
+        return self._call_with_pool("check_goal_complete", self._vision_pool, _do_check)
 
     def plan_interrupt(
         self,
@@ -693,8 +865,8 @@ class GeminiClient:
             indent=2,
         )
 
-        def _do_route() -> InterruptDecision:
-            response = self._vision_client.models.generate_content(
+        def _do_route(client) -> InterruptDecision:  # type: ignore[no-untyped-def]
+            response = client.models.generate_content(
                 model=self.config.vision_model,
                 contents=[
                     f"NEW user modification / interrupt utterance: {interrupt_text}",
@@ -710,7 +882,7 @@ class GeminiClient:
             )
             return self._parse_structured(response.text, InterruptDecision)
 
-        return self._call_with_retry("plan_interrupt", _do_route)
+        return self._call_with_pool("plan_interrupt", self._vision_pool, _do_route)
 
     def think_before_execution(
         self,
@@ -720,8 +892,8 @@ class GeminiClient:
         """Assess feasibility, scope, ambiguity, and lowest-token strategy BEFORE executing any UI actions."""
         from google.genai import types
 
-        def _do_think() -> ThoughtDecision:
-            response = self._vision_client.models.generate_content(
+        def _do_think(client) -> ThoughtDecision:  # type: ignore[no-untyped-def]
+            response = client.models.generate_content(
                 model=self.config.vision_model,
                 contents=[
                     f"User request: {command}",
@@ -736,7 +908,7 @@ class GeminiClient:
             )
             return self._parse_structured(response.text, ThoughtDecision)
 
-        return self._call_with_retry("think_before_execution", _do_think)
+        return self._call_with_pool("think_before_execution", self._vision_pool, _do_think)
 
     def think_mid_execution(
         self,
@@ -762,8 +934,8 @@ class GeminiClient:
             indent=2,
         )
 
-        def _do_mid_think() -> ThoughtDecision:
-            response = self._vision_client.models.generate_content(
+        def _do_mid_think(client) -> ThoughtDecision:  # type: ignore[no-untyped-def]
+            response = client.models.generate_content(
                 model=self.config.vision_model,
                 contents=[
                     f"Mid-execution watchdog context:\n{context}",
@@ -778,7 +950,7 @@ class GeminiClient:
             )
             return self._parse_structured(response.text, ThoughtDecision)
 
-        return self._call_with_retry("think_mid_execution", _do_mid_think)
+        return self._call_with_pool("think_mid_execution", self._vision_pool, _do_mid_think)
 
     def reflect_after_execution(
         self,
@@ -803,8 +975,8 @@ class GeminiClient:
             indent=2,
         )
 
-        def _do_reflect() -> PostExecutionReflection:
-            response = self._vision_client.models.generate_content(
+        def _do_reflect(client) -> PostExecutionReflection:  # type: ignore[no-untyped-def]
+            response = client.models.generate_content(
                 model=self.config.vision_model,
                 contents=[f"Execution summary:\n{context}"],
                 config=self._build_json_config(
@@ -815,7 +987,7 @@ class GeminiClient:
             )
             return self._parse_structured(response.text, PostExecutionReflection)
 
-        return self._call_with_retry("reflect_after_execution", _do_reflect)
+        return self._call_with_pool("reflect_after_execution", self._vision_pool, _do_reflect)
 
 
 class MockGeminiClient:
