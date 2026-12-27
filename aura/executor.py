@@ -72,6 +72,14 @@ class ActionExecutor:
                 message=f"No OS input performed for action '{action.value}': {command.reasoning}",
             )
 
+        if action == ActionType.SPEAK:
+            spoken = (command.text or command.reasoning or "").strip()
+            return ExecutionOutcome(
+                executed=True,
+                dry_run=self.dry_run,
+                message=f"Spoke to user: {spoken}",
+            )
+
         pixel_x: int | None = None
         pixel_y: int | None = None
         end_pixel_x: int | None = None

@@ -21,8 +21,10 @@ from aura.schemas import (
     GoalCheckResult,
     InterruptDecision,
     NormalizedBox,
+    PostExecutionReflection,
     TaskDecomposition,
     TaskTrack,
+    ThoughtDecision,
     ValidationResult,
 )
 from aura.screen import Screenshot
@@ -54,7 +56,55 @@ Return a structured `InterruptDecision` JSON following these EXACT rules:
   - Put ALL immediate actions in order inside `preempt_tasks`, put pending edits in `updated_tracks`, and keep `resume_current = true` so Aura finishes EVERY modification and then returns cleanly to its interrupted task!
 - CASE 5 — Recursive / nested interrupt (stack depth > 0, user interrupts an interrupt!):
   - Treat the active interrupt frame just like the current task: push the new `preempt_tasks` right on top so Aura finishes the newest modification, pops back to the previous interrupt frame, finishes it, and finally pops back to the original task!
+- CASE 6 — STOP / CANCEL / REPORT ALREADY-SEEN ITEMS (e.g. "please stop", "stop scrolling", "just give me whatever games you already saw under 100 rupees", "never mind"):
+  - Set `stop_all = true`, `resume_current = false`, leave `preempt_tasks = []`.
+  - Use the provided `observations_so_far` to write a concise, honest `spoken_answer` reading out anything actually seen so far (never hallucinate items that aren't in `observations_so_far` or the screenshot!).
 - Always write a short, natural, 1-sentence `reply_text` confirming what you will do (spoken aloud and shown as a desktop subtitle).
+"""
+
+THINKER_SYSTEM_PROMPT = """You are Aura's strategic thinking & feasibility module.
+BEFORE Aura clicks anything or spends API calls, pause and evaluate the user's request against the current screenshot:
+
+1. SCOPE & FEASIBILITY:
+   - Is this task practical to perform directly through the UI with a small number of steps?
+   - Watch out for IMPRACTICAL brute-force tasks such as: "find ALL games under Rs 100 on Steam" by scrolling the store homepage, scanning thousands/millions of catalog items, or browsing endlessly without a filter/search!
+   - If a UI lacks the exact filter requested, or if a faster direct method exists (e.g., Steam's Search + Max Price filter, Categories → Specials / Under ₹100, or opening a direct Chrome search like `store.steampowered.com/search/?maxprice=100`), say so clearly!
+
+2. TOKEN & STEP EFFICIENCY:
+   - Always choose the shortest, lowest-API-call strategy (search box, built-in filter, keyboard shortcut, direct URL in Chrome) over endless scrolling.
+
+3. AMBIGUITY & PROACTIVE QUESTIONS:
+   - If the request is ambiguous, missing crucial details, OR impractical as phrased, set `action = "ask_user"`, `feasible = false` (if impractical), `needs_confirmation = true`, and ask ONE concise, helpful question/suggestion in `spoken_message` and `question_for_user`.
+   - Example: "Scrolling through all Steam games to find every deal under ₹100 isn't practical since there are thousands of titles. Should I search Steam's Specials under ₹100, or search in Chrome for the best deals instead?"
+   - Also propose a concrete `refined_goal` so if the user says "yes" / "go ahead", Aura immediately executes the smart version!
+
+4. WHEN TO `proceed`:
+   - For clear, straightforward desktop actions (opening an app, playing a song/movie, typing in a chat, composing an email, navigating to Settings → Storage, searching a specific keyword), set `action = "proceed"`, `feasible = true`, `needs_confirmation = false`, and keep `spoken_message` empty string `""` (or a very short 1-sentence tip only if truly helpful). Do NOT annoy the user with unnecessary questions on simple clear commands!
+"""
+
+MID_THINKER_SYSTEM_PROMPT = """You are Aura's mid-execution strategic watchdog.
+Aura called you because execution hit a loop/stall (e.g. repeatedly scrolling with no progress) OR the planner reported `cannot_complete`.
+
+You are given:
+- The current assigned goal
+- Completed steps so far
+- Accumulated `observations_so_far` (items/data spotted on earlier screenshots)
+- Recent repeated actions & the trigger reason
+- The current screenshot
+
+Decide the SMARTEST next move in `ThoughtDecision`:
+- If continuing the same approach (like scrolling further) is impractical/wasteful:
+  - Prefer `action = "switch_strategy"` if there is an obvious smarter UI action visible right now (e.g. use the Search bar, click Specials / Price filter, or switch to Chrome to search directly) — write the new approach in `refined_goal`!
+  - Prefer `action = "ask_user"` if the user should choose between options (e.g., use Chrome search vs. stop and read out what was already seen vs. keep scrolling a little more).
+  - Prefer `action = "stop_and_report"` if enough info was already found or the goal genuinely cannot be completed practically — summarize the exact findings from `observations_so_far` and the current screenshot in `spoken_message`! Never hallucinate items!
+- Be concise, honest, and practical in `spoken_message` (1-2 natural sentences spoken aloud and shown on the desktop subtitle).
+"""
+
+REFLECTION_SYSTEM_PROMPT = """You are Aura's concise post-execution coach.
+Given the user's command, whether it succeeded, the number of tracks/API rounds used, and any observations,
+return `PostExecutionReflection`:
+- If the task took many rounds, hit a loop, failed, or could be done noticeably faster next time (e.g. using a filter, direct Chrome URL, or clearer wording), write ONE short helpful suggestion in `summary_note`.
+- If the run was already fast, clean, and optimal, return `summary_note = ""`.
 """
 
 CONTEXT_ANALYZER_SYSTEM_PROMPT = """You are Aura's task decomposer for strict sequential execution.
@@ -132,6 +182,8 @@ Rules:
   2) `failure_category="ambiguous_screenshot"` — the screenshot is genuinely ambiguous even after exiting fullscreen/minimizing obstructing windows.
   Do NOT give up because a button click missed, an app is loading, a section is empty (look elsewhere in the app!), or another app is temporarily in front.
 - STRICT NO-REPEAT RULE: NEVER go back to, re-open, or repeat apps/subtasks listed under `Completed & verified subtasks`. Carefully follow any coordinate/action suggestion from the previous validation failure (never repeat the exact same failing coordinates!). Output ONLY the remaining unfinished subtasks using the current screenshot to fill in exact x, y coordinates for anything visible now and needs_fresh_screen=true for anything not visible yet.
+- EFFICIENCY / NO INFINITE SCROLLING: NEVER scroll endlessly through a huge catalog (Steam store, Amazon, YouTube, etc.) looking for items by price or category! Instead use the app's **Search bar**, **Price / Sort filter**, **Specials / Categories menu**, or a direct web search in Chrome.
+- SPEAKING FINDINGS (`action="speak"`): When the user asks to "read out", "tell me", or "list" items visible on screen, emit a `speak` action with `text="..."` containing the concrete observed answer (leave x and y null).
 """
 
 VALIDATOR_SYSTEM_PROMPT = """You are Aura's post-action visual verifier.
@@ -149,11 +201,13 @@ Rules:
 - CRITICAL: IGNORE any changes in a Terminal, console, or command-prompt window displaying Aura's own logs (lines containing [i], [ii], [iii], [iv], "Executed ...", "Planned action ...", "[track_"). Those logs are NOT evidence that the target app responded!
 - CRITICAL: A hover tooltip alone (for example, 'Google Chrome' appearing above a dock icon) does NOT prove a click opened the app! For launching an app from the dock/desktop, require the app window, profile picker, menu, or active app indicator to actually open/appear.
 - For `type` actions: set success=true ONLY if the actual requested text (`text` field) is visibly present inside the target application input field in the AFTER screenshot (not in a terminal log).
+- For `speak` actions: set success=true when the spoken message answered what was requested based on visible screen data or accumulated observations.
 - For `click`, `double_click`, `right_click` actions: look for concrete visual response in the target app (focus ring, blinking cursor, highlighted/active input box, opened menu/dialog, toggled state, new window/tab/navigation).
 - For **play media** subtasks (Play button / double-click track to play): look for active playback evidence (**Pause** icon replacing **Play**, active progress bar/timer, track name in the now-playing bar, or video playing). If clicking a movie opened a **Buy / Rent / Subscribe / price** modal instead of playing, set `success=false` with suggestion: *"Paid/subscription item — press Escape/Back and choose a free/owned/Library title or play its Trailer instead of retrying paid genres."*
 - For `press`, `hotkey`, and `scroll` actions: look for the expected UI change (submitted message, search results, shifted scroll content, dialog opened/closed).
 - For click, double_click, right_click, type, press, hotkey, and scroll actions: if BEFORE and AFTER are pixel-identical or show no visible change in the target app (ignoring terminal logs and bare hover tooltips), you MUST set success=false.
 - Never invent or hallucinate state changes that are not visible in the AFTER screenshot.
+- When the goal asks to find, compare, or read out items (e.g. games under ₹100, prices, offers, storage usage, search results), put any concrete matching details you actually SEE in the AFTER screenshot into `observation` (short comma-separated note). Otherwise leave `observation` null.
 - When success=false, give a short, concrete `suggestion` for replanning from this failed subtask (e.g. "Click slightly lower inside the message box before typing", "Use double_click instead of click", "Press Escape to dismiss the context menu", "That section is empty; switch to Home/Store/Search", "Text did not appear; click directly inside the target input field first").
 """
 
@@ -609,8 +663,9 @@ class GeminiClient:
         stack_frames: list[TaskTrack],
         pending_tracks: list[TaskTrack],
         completed_tracks: list[TaskTrack],
+        observations: list[str] | None = None,
     ) -> InterruptDecision:
-        """Route a mid-execution 'Hey Aura, ...' modification against the live task stack."""
+        """Route a mid-execution voice modification/stop request against the live task stack."""
         from google.genai import types
 
         state_summary = json.dumps(
@@ -633,6 +688,7 @@ class GeminiClient:
                     {"track_id": t.track_id, "name": t.name, "goal": t.goal}
                     for t in completed_tracks
                 ],
+                "observations_so_far": observations or [],
             },
             indent=2,
         )
@@ -655,6 +711,111 @@ class GeminiClient:
             return self._parse_structured(response.text, InterruptDecision)
 
         return self._call_with_retry("plan_interrupt", _do_route)
+
+    def think_before_execution(
+        self,
+        screenshot: Screenshot,
+        command: str,
+    ) -> ThoughtDecision:
+        """Assess feasibility, scope, ambiguity, and lowest-token strategy BEFORE executing any UI actions."""
+        from google.genai import types
+
+        def _do_think() -> ThoughtDecision:
+            response = self._vision_client.models.generate_content(
+                model=self.config.vision_model,
+                contents=[
+                    f"User request: {command}",
+                    "CURRENT screenshot:",
+                    types.Part.from_bytes(data=screenshot.png_bytes, mime_type=screenshot.mime_type),
+                ],
+                config=self._build_json_config(
+                    self.config.vision_model,
+                    ThoughtDecision,
+                    THINKER_SYSTEM_PROMPT,
+                ),
+            )
+            return self._parse_structured(response.text, ThoughtDecision)
+
+        return self._call_with_retry("think_before_execution", _do_think)
+
+    def think_mid_execution(
+        self,
+        screenshot: Screenshot,
+        command: str,
+        *,
+        completed_steps: list[ActionCommand],
+        observations: list[str],
+        recent_actions: list[str],
+        reason: str,
+    ) -> ThoughtDecision:
+        """Re-evaluate strategy when Aura detects a repeated loop, stall, or cannot_complete mid-execution."""
+        from google.genai import types
+
+        context = json.dumps(
+            {
+                "goal": command,
+                "trigger_reason": reason,
+                "completed_steps_count": len(completed_steps),
+                "recent_actions": recent_actions[-8:],
+                "observations_so_far": observations[-20:],
+            },
+            indent=2,
+        )
+
+        def _do_mid_think() -> ThoughtDecision:
+            response = self._vision_client.models.generate_content(
+                model=self.config.vision_model,
+                contents=[
+                    f"Mid-execution watchdog context:\n{context}",
+                    "CURRENT screenshot:",
+                    types.Part.from_bytes(data=screenshot.png_bytes, mime_type=screenshot.mime_type),
+                ],
+                config=self._build_json_config(
+                    self.config.vision_model,
+                    ThoughtDecision,
+                    MID_THINKER_SYSTEM_PROMPT,
+                ),
+            )
+            return self._parse_structured(response.text, ThoughtDecision)
+
+        return self._call_with_retry("think_mid_execution", _do_mid_think)
+
+    def reflect_after_execution(
+        self,
+        command: str,
+        *,
+        success: bool,
+        track_count: int,
+        total_steps: int,
+        total_attempts: int,
+        observations: list[str],
+    ) -> PostExecutionReflection:
+        """Return a brief post-execution tip/suggestion if the run could be faster or smoother next time."""
+        context = json.dumps(
+            {
+                "command": command,
+                "success": success,
+                "track_count": track_count,
+                "total_steps": total_steps,
+                "total_attempts": total_attempts,
+                "observations": observations[-10:],
+            },
+            indent=2,
+        )
+
+        def _do_reflect() -> PostExecutionReflection:
+            response = self._vision_client.models.generate_content(
+                model=self.config.vision_model,
+                contents=[f"Execution summary:\n{context}"],
+                config=self._build_json_config(
+                    self.config.vision_model,
+                    PostExecutionReflection,
+                    REFLECTION_SYSTEM_PROMPT,
+                ),
+            )
+            return self._parse_structured(response.text, PostExecutionReflection)
+
+        return self._call_with_retry("reflect_after_execution", _do_reflect)
 
 
 class MockGeminiClient:
@@ -804,7 +965,17 @@ class MockGeminiClient:
         stack_frames: list[TaskTrack],  # noqa: ARG002
         pending_tracks: list[TaskTrack],  # noqa: ARG002
         completed_tracks: list[TaskTrack],  # noqa: ARG002
+        observations: list[str] | None = None,
     ) -> InterruptDecision:
+        lower = interrupt_text.lower()
+        if any(tok in lower for tok in ("stop", "cancel", "abort", "never mind")):
+            obs_text = "; ".join(observations) if observations else "no matching items were captured yet"
+            return InterruptDecision(
+                reply_text="Stopping now.",
+                stop_all=True,
+                resume_current=False,
+                spoken_answer=f"Stopped. So far I saw: {obs_text}.",
+            )
         return InterruptDecision(
             reply_text=f"Got it, handling '{interrupt_text}' first, then returning to your previous task.",
             preempt_tasks=[
@@ -817,3 +988,45 @@ class MockGeminiClient:
             ],
             resume_current=True,
         )
+
+    def think_before_execution(
+        self,
+        screenshot: Screenshot,  # noqa: ARG002
+        command: str,
+    ) -> ThoughtDecision:
+        return ThoughtDecision(
+            feasible=True,
+            action="proceed",
+            strategy_summary=f"Direct mock plan for: {command}",
+            spoken_message="",
+        )
+
+    def think_mid_execution(
+        self,
+        screenshot: Screenshot,  # noqa: ARG002
+        command: str,  # noqa: ARG002
+        *,
+        completed_steps: list[ActionCommand],  # noqa: ARG002
+        observations: list[str],
+        recent_actions: list[str],  # noqa: ARG002
+        reason: str,
+    ) -> ThoughtDecision:
+        obs_text = "; ".join(observations) if observations else "nothing matching yet"
+        return ThoughtDecision(
+            feasible=False,
+            action="stop_and_report",
+            strategy_summary=f"Stopped due to: {reason}",
+            spoken_message=f"I paused because I was repeating steps ({reason}). So far I saw: {obs_text}.",
+        )
+
+    def reflect_after_execution(
+        self,
+        command: str,  # noqa: ARG002
+        *,
+        success: bool,  # noqa: ARG002
+        track_count: int,  # noqa: ARG002
+        total_steps: int,  # noqa: ARG002
+        total_attempts: int,  # noqa: ARG002
+        observations: list[str],  # noqa: ARG002
+    ) -> PostExecutionReflection:
+        return PostExecutionReflection(summary_note="")

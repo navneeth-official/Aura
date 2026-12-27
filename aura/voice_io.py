@@ -49,6 +49,24 @@ def _match_wake(text: str, wake_word: str = "hey aura", quit_phrase: str = "quit
     return ("wake", trailing if trailing else None)
 
 
+_MID_TASK_INTERRUPT_RE = re.compile(
+    r"\b("
+    r"aura|ahora|ora"
+    r"|stop|cancel|abort|halt|pause|freeze|enough"
+    r"|never\s+mind|forget\s+it|don'?t\s+scroll|stop\s+scrolling"
+    r"|instead|switch\s+to|change\s+(?:it|that|this|the)"
+    r"|search\s+in\s+chrome|open\s+chrome|use\s+chrome|try\s+chrome|use\s+(?:a\s+)?filter"
+    r"|just\s+(?:give|tell|show|read)\s+me|already\s+(?:seen|found|saw)|what\s+(?:have|did)\s+you\s+(?:see|find)"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_mid_task_interrupt(text: str) -> bool:
+    """Return True if an utterance spoken while Aura is executing looks like a stop/redirect/modification."""
+    return bool(_MID_TASK_INTERRUPT_RE.search(text or ""))
+
+
 class SpeechOutput:
     """Zero-dependency TTS speaker (macOS `say`, Linux `spd-say`/`espeak`) with echo-guard flag."""
 
@@ -159,6 +177,8 @@ class AlwaysOnVoiceListener:
         self.interrupt_queue = interrupt_queue or queue.Queue()
         self.interrupt_event = interrupt_event or threading.Event()
         self.quit_event = quit_event or threading.Event()
+        self.waiting_for_answer_event = threading.Event()
+        self.answer_queue: queue.Queue[str] = queue.Queue()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         # When True, the next spoken utterance is treated as a command even without repeating "Hey Aura"
@@ -195,6 +215,34 @@ class AlwaysOnVoiceListener:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
 
+    def ask_user(self, question: str, *, timeout: float | None = None) -> str | None:
+        """Speak a question aloud, show it as a desktop subtitle, and wait hands-free for the user's answer."""
+        wait_seconds = timeout if timeout is not None else self.config.ask_user_timeout_seconds
+        # Clear any stale answer before speaking the new question
+        while not self.answer_queue.empty():
+            try:
+                self.answer_queue.get_nowait()
+            except queue.Empty:
+                break
+
+        self._sub("AURA", question)
+        self._speak(question)
+        self.waiting_for_answer_event.set()
+        self._sub("LISTENING", "Waiting for your spoken answer...")
+        deadline = time.monotonic() + max(1.0, wait_seconds)
+        try:
+            while time.monotonic() < deadline and not self._stop_event.is_set() and not self.quit_event.is_set():
+                remaining = max(0.1, min(0.25, deadline - time.monotonic()))
+                try:
+                    ans = self.answer_queue.get(timeout=remaining).strip()
+                    if ans:
+                        return ans
+                except queue.Empty:
+                    continue
+            return None
+        finally:
+            self.waiting_for_answer_event.clear()
+
     def _sub(self, speaker: str, text: str) -> None:
         if self.subtitle_fn is not None:
             try:
@@ -218,6 +266,10 @@ class AlwaysOnVoiceListener:
             self.interrupt_event.set()
             return
         self._sub("YOU", command)
+        if self.waiting_for_answer_event.is_set():
+            print(f"\n[voice] Answer: {command}")
+            self.answer_queue.put(command)
+            return
         if self.executing_event.is_set():
             print(f"\n[interrupt] Heard mid-task modification: {command}")
             self._sub("INTERRUPT", command)
@@ -235,10 +287,11 @@ class AlwaysOnVoiceListener:
             time.sleep(0.1)
             return False
 
-        direct = self.direct_listen_event.is_set()
+        answering = self.waiting_for_answer_event.is_set()
+        direct = answering or self.direct_listen_event.is_set()
         captured = self._record_followup_fn() if direct else self._record_utterance_fn()
         if captured is None or self._stop_event.is_set() or self.quit_event.is_set():
-            if direct:
+            if not answering and direct:
                 self.direct_listen_event.clear()
             return False
         if self.speaking_event.is_set():
@@ -265,8 +318,13 @@ class AlwaysOnVoiceListener:
             self.interrupt_event.set()
             return True
 
+        # Answering a question from Aura's thinking module (highest priority, no wake phrase needed)
+        if self.waiting_for_answer_event.is_set():
+            self._dispatch_utterance(heard)
+            return True
+
         # Direct listen mode (right after launch or after answering "Hey Aura") accepts any command immediately
-        if direct:
+        if direct and not self.executing_event.is_set():
             self.direct_listen_event.clear()
             kind, extracted = _match_wake(heard, wake_word=self.config.wake_word, quit_phrase=self.config.quit_phrase)
             cmd = extracted if (kind == "wake" and extracted) else heard
@@ -279,7 +337,14 @@ class AlwaysOnVoiceListener:
             self.quit_event.set()
             self.interrupt_event.set()
             return True
+
         if kind == "ignore":
+            # While executing, accept natural stop / cancel / redirect instructions even without "Hey Aura"!
+            if self.executing_event.is_set() and _is_mid_task_interrupt(heard):
+                self._dispatch_utterance(heard)
+                return True
+            if self.executing_event.is_set():
+                print(f"[voice] Ignored while executing (say 'Aura' or 'stop' to interrupt): {heard}")
             return False
 
         if inline_cmd:

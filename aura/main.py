@@ -209,6 +209,7 @@ def main(argv: list[str] | None = None) -> int:
         interrupt_event=interrupt_event,
         subtitle_fn=subtitles.show if subtitles is not None else None,
         speak_fn=(lambda msg: speaker.speak(msg, blocking=True)) if speaker is not None else None,
+        ask_user_fn=(lambda q: listener.ask_user(q)) if listener is not None else None,
     )
 
     try:

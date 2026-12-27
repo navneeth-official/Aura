@@ -57,6 +57,18 @@ def _should_tile_after(step: ActionCommand) -> bool:
     return False
 
 
+def _action_signature(step: ActionCommand) -> str:
+    """Normalized signature used to detect unproductive repetitive action loops (e.g. infinite scrolling)."""
+    if step.action == ActionType.SCROLL:
+        direction = "down" if (step.scroll_amount or 0) <= 0 else "up"
+        return f"scroll:{direction}"
+    if step.action == ActionType.WAIT:
+        return "wait"
+    if step.action == ActionType.PRESS and step.key:
+        return f"press:{step.key.lower()}"
+    return f"{step.action.value}:{(step.target_description or '').strip().lower()[:40]}"
+
+
 class AuraAgent:
     """Orchestrates planning, per-step execution & visual validation, and replanning for one track."""
 
@@ -76,6 +88,10 @@ class AuraAgent:
         cancel_event: threading.Event | None = None,
         interrupt_event: threading.Event | None = None,
         step_callback: Callable[[str], None] | None = None,
+        speak_fn: Callable[[str], None] | None = None,
+        ask_user_fn: Callable[[str], str | None] | None = None,
+        subtitle_fn: Callable[[str, str], None] | None = None,
+        observations: list[str] | None = None,
     ) -> None:
         self.config = config
         self.brain = brain
@@ -94,6 +110,25 @@ class AuraAgent:
         self.cancel_event = cancel_event
         self.interrupt_event = interrupt_event
         self.step_callback = step_callback
+        self.speak_fn = speak_fn
+        self.ask_user_fn = ask_user_fn
+        self.subtitle_fn = subtitle_fn
+        self.observations: list[str] = observations if observations is not None else []
+
+    def _speak(self, text: str) -> None:
+        clean = (text or "").strip()
+        if not clean:
+            return
+        if self.speak_fn is not None:
+            try:
+                self.speak_fn(clean)
+            except Exception:
+                pass
+        elif self.subtitle_fn is not None:
+            try:
+                self.subtitle_fn("AURA", clean)
+            except Exception:
+                pass
 
     def _log(self, msg: str) -> None:
         if not self.log_prefix:
@@ -188,6 +223,9 @@ class AuraAgent:
         failure_rounds = 0
         ambiguity_retries = 0
         round_num = 0
+        last_action_sig: str | None = None
+        repeat_streak = 0
+        recent_actions: list[str] = []
         unlimited_retries = self.config.max_retries == 0
         max_rounds = None if unlimited_retries else (self.config.max_retries + 20)
         last_after_shot: Screenshot | None = None
@@ -418,13 +456,15 @@ class AuraAgent:
                             # Step (iii): Execute this atomic subtask (full TYPE string runs in one go)
                             self._log(f"[iii] Executing subtask {step_idx}/{total_steps}...")
                             execution = self.executor.execute(step)
+                            if step.action == ActionType.SPEAK and (step.text or step.reasoning):
+                                self._speak(step.text or step.reasoning)
                             self._log(f"[iii] {execution.message}")
 
                             if execution.executed:
                                 self._bump_screen_version()
                                 planned_version = self._current_screen_version()
 
-                            if not self.config.dry_run and self.config.action_settle_seconds > 0:
+                            if not self.config.dry_run and self.config.action_settle_seconds > 0 and step.action != ActionType.SPEAK:
                                 self.sleep_fn(self.config.action_settle_seconds)
 
                             # Keep all open apps un-fullscreened and neatly tiled above the Dock
@@ -466,6 +506,11 @@ class AuraAgent:
                             validation.model_dump_json(indent=2) + "\n",
                         )
                         self._log(f"[iv] Subtask {step_idx} validation success={validation.success}: {validation.reason}")
+                        if validation.observation:
+                            obs = validation.observation.strip()
+                            if obs and obs not in self.observations:
+                                self.observations.append(obs)
+                                self._log(f"[obs] Noted: {obs}")
 
                         attempts.append(
                             AttemptRecord(
@@ -511,6 +556,14 @@ class AuraAgent:
                                 )
                             break
 
+                        sig = _action_signature(step)
+                        recent_actions.append(sig)
+                        if sig == last_action_sig:
+                            repeat_streak += 1
+                        else:
+                            last_action_sig = sig
+                            repeat_streak = 1
+
                         completed_steps.append(step)
                         last_after_shot = after
                 finally:
@@ -544,6 +597,69 @@ class AuraAgent:
 
                 remaining_work = goal_check.remaining_work or goal_check.reason
                 failure_context = None
+
+                # Mid-execution anti-loop watchdog: NEVER repeat scroll/wait forever (e.g. 43 rounds!)
+                mid_think = getattr(self.brain, "think_mid_execution", None)
+                if (
+                    self.config.enable_thinking
+                    and mid_think is not None
+                    and last_action_sig is not None
+                    and repeat_streak >= self.config.max_repeat_action_streak
+                ):
+                    reason = (
+                        f"Repeated '{last_action_sig}' {repeat_streak} times in a row without completing the goal"
+                    )
+                    self._log(f"\n[think] Loop detected: {reason}. Re-evaluating strategy...")
+                    thought = mid_think(
+                        last_after_shot,
+                        command,
+                        completed_steps=completed_steps,
+                        observations=self.observations,
+                        recent_actions=recent_actions,
+                        reason=reason,
+                    )
+                    self._log(f"[think] Decision action={thought.action}: {thought.strategy_summary}")
+                    if thought.action == "stop_and_report":
+                        if thought.spoken_message:
+                            self._speak(thought.spoken_message)
+                        final_message = thought.spoken_message or f"Stopped after {reason}."
+                        break
+                    if thought.action == "ask_user":
+                        prompt_text = thought.spoken_message or thought.question_for_user or (
+                            f"I've repeated '{last_action_sig}' {repeat_streak} times without finishing. "
+                            "Should I try a different approach or stop and tell you what I saw?"
+                        )
+                        answer = self.ask_user_fn(prompt_text) if self.ask_user_fn is not None else None
+                        if answer is None:
+                            self._speak(prompt_text)
+                            final_message = prompt_text
+                            break
+                        ans_lower = answer.lower()
+                        if any(tok in ans_lower for tok in ("stop", "cancel", "abort", "no", "enough", "just give", "already saw", "already seen")):
+                            obs_summary = "; ".join(self.observations) if self.observations else "no matching items were captured yet"
+                            msg = f"Okay, stopping. So far I saw: {obs_summary}."
+                            self._speak(msg)
+                            final_message = msg
+                            break
+                        if any(tok in ans_lower for tok in ("yes", "sure", "okay", "ok", "go ahead", "please")) and thought.refined_goal:
+                            command = thought.refined_goal
+                        else:
+                            command = answer
+                        remaining_work = command
+                        repeat_streak = 0
+                        last_action_sig = None
+                        self._log(f"[think] Switched goal based on your answer -> {command}")
+                        continue
+                    if thought.action == "switch_strategy" and thought.refined_goal:
+                        if thought.spoken_message:
+                            self._speak(thought.spoken_message)
+                        command = thought.refined_goal
+                        remaining_work = command
+                        repeat_streak = 0
+                        last_action_sig = None
+                        self._log(f"[think] Switching strategy automatically -> {command}")
+                        continue
+
                 self._log(f"[ii] Remaining work detected: {remaining_work}")
                 self._log("[ii] Continuing to next planning round...")
                 final_message = (
@@ -555,6 +671,7 @@ class AuraAgent:
             success=success,
             interrupted=interrupted,
             completed_steps=completed_steps,
+            observations=list(self.observations),
             plan_files=plan_files,
             attempts=attempts,
             final_message=final_message,

@@ -50,6 +50,10 @@ class AuraConfig:
     always_on_voice: bool = True
     voice_feedback: bool = True
     show_subtitles: bool = True
+    # Thinking / feasibility module & anti-loop guard
+    enable_thinking: bool = True
+    max_repeat_action_streak: int = 4
+    ask_user_timeout_seconds: float = 15.0
     # Desktop HUD behavior (hide Aura's own floating pill during screenshots by default, like Skydive)
     hide_hud_during_capture: bool = True
 
@@ -135,5 +139,8 @@ class AuraConfig:
             always_on_voice=_env_bool("ALWAYS_ON_VOICE", True),
             voice_feedback=_env_bool("VOICE_FEEDBACK", True),
             show_subtitles=_env_bool("SHOW_SUBTITLES", True),
+            enable_thinking=_env_bool("ENABLE_THINKING", True),
+            max_repeat_action_streak=max(2, int(os.getenv("MAX_REPEAT_ACTION_STREAK", "4"))),
+            ask_user_timeout_seconds=max(5.0, float(os.getenv("ASK_USER_TIMEOUT_SECONDS", "15.0"))),
             hide_hud_during_capture=_env_bool("HIDE_HUD_DURING_CAPTURE", True),
         )

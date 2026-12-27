@@ -408,9 +408,11 @@ def _join_names(names: list[str]) -> str:
 
 
 def build_spoken_summary(summary: RunSummary, *, cancelled: bool = False) -> str:
-    """Build a natural, concise TTS summary of executed tasks and ask for follow-up queries."""
+    """Build a natural, concise TTS summary of executed tasks, optional future tip, and follow-up question."""
+    tip = f" Tip for next time: {summary.reflection.strip()}" if getattr(summary, "reflection", None) else ""
     if cancelled:
-        return "I stopped the current tasks. Is there anything else you'd like me to do?"
+        msg = summary.final_message.strip() if summary.final_message else "I stopped the current tasks."
+        return f"{msg}{tip} Is there anything else you'd like me to do?"
 
     tracks = summary.tracks or []
     succeeded = [t for t in tracks if t.success]
@@ -419,21 +421,23 @@ def build_spoken_summary(summary: RunSummary, *, cancelled: bool = False) -> str
     if summary.success:
         if succeeded:
             names = _join_names([t.name for t in succeeded])
-            return f"Done! I completed {names}. Is there anything else you'd like me to do?"
-        return "Done! I completed your request. Is there anything else you'd like me to do?"
+            return f"Done! I completed {names}.{tip} Is there anything else you'd like me to do?"
+        return f"Done! I completed your request.{tip} Is there anything else you'd like me to do?"
 
     if succeeded and failed:
         fail_name = failed[0].name
         return (
             f"I completed {len(succeeded)} out of {len(tracks)} tasks, "
-            f"but couldn't finish {fail_name}. Would you like me to try again or do something else?"
+            f"but couldn't finish {fail_name}.{tip} Would you like me to try again or do something else?"
         )
     if failed:
         return (
-            f"I couldn't complete {failed[0].name}. "
+            f"I couldn't complete {failed[0].name}.{tip} "
             "Would you like me to try again or do something else?"
         )
-    return "I couldn't finish that task. Would you like me to try something else?"
+    if summary.final_message:
+        return f"{summary.final_message.strip()}{tip} Would you like me to try something else?"
+    return f"I couldn't finish that task.{tip} Would you like me to try something else?"
 
 
 def run_continuous_session(
@@ -568,12 +572,13 @@ def run_continuous_session(
             if errored is not None:
                 _say("I hit an error while running that task. Is there anything else you'd like me to try?")
             elif summary is not None:
-                spoken = build_spoken_summary(summary, cancelled=was_cancelled)
+                was_stopped = was_cancelled or summary.interrupted
+                spoken = build_spoken_summary(summary, cancelled=was_stopped)
                 _emit(
                     on_event,
                     AuraUIEvent(
-                        status="stopped" if was_cancelled else ("done" if summary.success else "error"),
-                        headline="Stopped" if was_cancelled else ("Done" if summary.success else "Needs attention"),
+                        status="stopped" if was_stopped else ("done" if summary.success else "error"),
+                        headline="Stopped" if was_stopped else ("Done" if summary.success else "Needs attention"),
                         detail=summary.final_message,
                         transcript=cmd,
                         log_line=summary.final_message,

@@ -19,6 +19,7 @@ class ActionType(str, Enum):
     HOTKEY = "hotkey"
     SCROLL = "scroll"
     WAIT = "wait"
+    SPEAK = "speak"
     DONE = "done"
     CANNOT_COMPLETE = "cannot_complete"
 
@@ -161,6 +162,13 @@ class ValidationResult(BaseModel):
     suggestion: Optional[str] = Field(
         default=None,
         description="If success is False, actionable guidance for replanning from the failed subtask.",
+    )
+    observation: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional concise note of concrete data/items seen in the AFTER screenshot that relate "
+            "to the user's goal (e.g. game titles & prices under Rs 100, search results, error messages)."
+        ),
     )
 
 
@@ -306,6 +314,72 @@ class InterruptDecision(BaseModel):
         default=None,
         description="Optional replacement goal for the interrupted task when resuming it.",
     )
+    stop_all: bool = Field(
+        default=False,
+        description=(
+            "Set true when the user asks to STOP / CANCEL / ABORT execution (e.g. 'please stop', "
+            "'just give me what you already saw', 'never mind'). Clears the entire stack and stops immediately."
+        ),
+    )
+    spoken_answer: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional spoken answer to read aloud immediately (for example, summarizing the observed items "
+            "when the user says 'stop and tell me what you already found')."
+        ),
+    )
+
+
+class ThoughtDecision(BaseModel):
+    """Strategic reasoning output before execution or when a loop/stall is detected mid-execution."""
+
+    feasible: bool = Field(
+        description=(
+            "True if the request can be completed practically and token-efficiently with a clear UI strategy. "
+            "False if it requires brute-force scrolling/scanning thousands of items, missing permissions, or isn't possible as phrased."
+        )
+    )
+    action: Literal["proceed", "ask_user", "stop_and_report", "switch_strategy"] = Field(
+        description=(
+            "'proceed' to execute the efficient strategy, "
+            "'ask_user' to ask a clarifying question or confirm a smarter alternative before acting, "
+            "'switch_strategy' to pivot immediately to a better approach (mid-execution), "
+            "or 'stop_and_report' to halt and explain/read out what was found."
+        )
+    )
+    strategy_summary: str = Field(
+        description="Brief lowest-token execution plan (prefer search, filters, categories, or direct URLs over scrolling)."
+    )
+    spoken_message: str = Field(
+        description=(
+            "Concise natural message (1-2 sentences) to speak aloud and show on the desktop subtitle: "
+            "explain feasibility limits, propose a smarter approach, ask the user a question, or report findings."
+        )
+    )
+    question_for_user: Optional[str] = Field(
+        default=None,
+        description="Specific question or confirmation prompt when action='ask_user'.",
+    )
+    refined_goal: Optional[str] = Field(
+        default=None,
+        description="Optional cleaner, more efficient goal text to execute instead of the raw request.",
+    )
+    needs_confirmation: bool = Field(
+        default=False,
+        description="True when Aura suggests a different approach and wants the user's yes/no before proceeding.",
+    )
+
+
+class PostExecutionReflection(BaseModel):
+    """Concise coaching note produced after execution to help the user get faster/better results next time."""
+
+    summary_note: str = Field(
+        default="",
+        description=(
+            "Optional 1-sentence practical tip for future requests (e.g. a faster filter, Chrome URL, "
+            "or clearer phrasing). Leave empty string if the execution was already optimal."
+        ),
+    )
 
 
 class RunSummary(BaseModel):
@@ -315,6 +389,8 @@ class RunSummary(BaseModel):
     success: bool
     interrupted: bool = False
     completed_steps: list[ActionCommand] = Field(default_factory=list)
+    observations: list[str] = Field(default_factory=list)
+    reflection: Optional[str] = None
     plan_files: list[str] = Field(default_factory=list)
     attempts: list[AttemptRecord] = Field(default_factory=list)
     tracks: list[TrackSummary] = Field(default_factory=list)

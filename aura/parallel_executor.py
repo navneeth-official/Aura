@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import queue
 import threading
 import time
@@ -50,11 +51,11 @@ class ParallelExecutor:
     """Decomposes a voice query into ordered task tracks and executes them.
 
     In the default ``sequential`` mode:
+    - Thinks before executing to check feasibility, token-efficiency, and ambiguities (asking the user if needed).
     - Completes ONE task/app 100% before starting the next (zero mixing/interleaving).
-    - Supports recursive mid-execution interrupts ('Hey Aura, ...') via an explicit LIFO
-      call stack: modifies pending tasks in place so old goals never run, OR preempts the
-      active task to run urgent modification(s) immediately (even nested interrupts inside
-      interrupts!) before popping back and resuming the interrupted task right where it left off.
+    - Supports recursive mid-execution interrupts & immediate stop/report requests via an explicit LIFO
+      call stack: modifies pending tasks in place so old goals never run, OR preempts the active task to run
+      urgent modification(s) immediately (even nested interrupts inside interrupts!) before popping back.
     - Expands only the active task's app window to fill the usable screen during that task.
     - Minimizes/hides the app window once its task finishes so no two windows compete.
     - After ALL tasks finish, restores/un-minimizes every task app and tiles them side-by-side
@@ -80,6 +81,7 @@ class ParallelExecutor:
         on_event: EventCallback | None = None,
         subtitle_fn: Callable[[str, str], None] | None = None,
         speak_fn: Callable[[str], None] | None = None,
+        ask_user_fn: Callable[[str], str | None] | None = None,
     ) -> None:
         self.config = config
         self.brain = brain
@@ -107,6 +109,7 @@ class ParallelExecutor:
         self.on_event = on_event
         self.subtitle_fn = subtitle_fn
         self.speak_fn = speak_fn
+        self.ask_user_fn = ask_user_fn
 
     def _emit_event(self, event: AuraUIEvent) -> None:
         if self.on_event is None:
@@ -183,6 +186,7 @@ class ParallelExecutor:
         step_callback: Callable[[str], None] | None = None,
         initial_completed_steps: list[ActionCommand] | None = None,
         use_interrupt: bool = False,
+        observations: list[str] | None = None,
     ) -> tuple[TrackSummary, bool]:
         track_dir = (run_dir / "tracks" / track.track_id) if (run_dir is not None and use_track_subdir) else run_dir
         agent = AuraAgent(
@@ -200,6 +204,10 @@ class ParallelExecutor:
             cancel_event=self.cancel_event,
             interrupt_event=self.interrupt_event if use_interrupt else None,
             step_callback=step_callback,
+            speak_fn=self.speak_fn,
+            ask_user_fn=self.ask_user_fn,
+            subtitle_fn=self.subtitle_fn,
+            observations=observations,
         )
         summary = agent.run(
             track.goal,
@@ -217,6 +225,35 @@ class ParallelExecutor:
         )
         return track_summary, summary.interrupted
 
+    def _call_plan_interrupt(
+        self,
+        shot: Screenshot,
+        utterance: str,
+        *,
+        active_track: TaskTrack,
+        active_completed_steps: list[ActionCommand],
+        stack_frames: list[TaskTrack],
+        pending_tracks: list[TaskTrack],
+        completed_tracks: list[TaskTrack],
+        observations: list[str],
+    ):  # type: ignore[no-untyped-def]
+        kwargs: dict[str, object] = {
+            "active_track": active_track,
+            "active_completed_steps": active_completed_steps,
+            "stack_frames": stack_frames,
+            "pending_tracks": pending_tracks,
+            "completed_tracks": completed_tracks,
+        }
+        try:
+            sig = inspect.signature(self.brain.plan_interrupt)
+            if "observations" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                kwargs["observations"] = list(observations)
+        except (TypeError, ValueError):
+            pass
+        return self.brain.plan_interrupt(shot, utterance, **kwargs)  # type: ignore[arg-type]
+
     def _apply_interrupt_utterances(
         self,
         utterances: list[str],
@@ -225,8 +262,13 @@ class ParallelExecutor:
         pending_original: list[TaskTrack],
         completed_tracks: list[TaskTrack],
         interrupt_counter: list[int],
-    ) -> None:
-        """Route one or more queued modification utterances onto the live LIFO task stack."""
+        observations: list[str] | None = None,
+    ) -> tuple[bool, str]:
+        """Route one or more queued modification/stop utterances onto the live LIFO task stack.
+
+        Returns ``(stop_all, stop_message)``.
+        """
+        obs_list = observations if observations is not None else []
         working_current: _TaskFrame | None = current_frame
         for utterance in utterances:
             interrupt_counter[0] += 1
@@ -243,7 +285,7 @@ class ParallelExecutor:
             suspended_tracks = [f.track for f in reversed(stack)]
 
             shot = self.screenshot_fn()
-            decision = self.brain.plan_interrupt(
+            decision = self._call_plan_interrupt(
                 shot,
                 utterance,
                 active_track=active_track,
@@ -251,7 +293,17 @@ class ParallelExecutor:
                 stack_frames=suspended_tracks,
                 pending_tracks=list(pending_original),
                 completed_tracks=list(completed_tracks),
+                observations=obs_list,
             )
+
+            if getattr(decision, "stop_all", False):
+                msg = (decision.spoken_answer or decision.reply_text or "Stopped by user.").strip()
+                print(f"[interrupt #{int_num}] STOP ALL: {msg}")
+                self._speak(msg)
+                stack.clear()
+                pending_original.clear()
+                return True, msg
+
             print(f"[interrupt #{int_num}] {decision.reply_text}")
             self._speak(decision.reply_text)
 
@@ -348,6 +400,7 @@ class ParallelExecutor:
                     f"[interrupt #{int_num}] Pushed {len(decision.preempt_tasks)} urgent task(s) "
                     f"at stack depth {base_depth + 1}: {names}"
                 )
+        return False, ""
 
     def _run_sequential(
         self,
@@ -364,11 +417,13 @@ class ParallelExecutor:
         ordered_tracks: list[TrackSummary] = []
         all_completed: list[ActionCommand] = []
         all_attempts: list[AttemptRecord] = []
+        observations: list[str] = []
         completed_track_objs: list[TaskTrack] = []
         touched_apps: list[str] = []
         seen_apps: set[str] = set()
         failed_at: TrackSummary | None = None
         cancelled = False
+        stop_message = ""
         interrupt_counter = [0]
 
         pending_original: list[TaskTrack] = list(tracks)
@@ -434,14 +489,19 @@ class ParallelExecutor:
             # (allows modifying an unstarted task before it even opens!)
             pre_interrupts = self._drain_interrupts()
             if pre_interrupts:
-                self._apply_interrupt_utterances(
+                should_stop, stop_msg = self._apply_interrupt_utterances(
                     pre_interrupts,
                     frame,
                     stack,
                     pending_original,
                     completed_track_objs,
                     interrupt_counter,
+                    observations=observations,
                 )
+                if should_stop:
+                    cancelled = True
+                    stop_message = stop_msg
+                    break
                 continue
 
             track = frame.track
@@ -501,6 +561,7 @@ class ParallelExecutor:
                 step_callback=_on_step,
                 initial_completed_steps=frame.completed_steps or None,
                 use_interrupt=True,
+                observations=observations,
             )
 
             if was_interrupted:
@@ -515,14 +576,21 @@ class ParallelExecutor:
 
                 mid_interrupts = self._drain_interrupts()
                 if mid_interrupts:
-                    self._apply_interrupt_utterances(
+                    should_stop, stop_msg = self._apply_interrupt_utterances(
                         mid_interrupts,
                         frame,
                         stack,
                         pending_original,
                         completed_track_objs,
                         interrupt_counter,
+                        observations=observations,
                     )
+                    if should_stop:
+                        cancelled = True
+                        stop_message = stop_msg
+                        all_completed.extend(frame.completed_steps)
+                        all_attempts.extend(frame.attempts)
+                        break
                 else:
                     # Spurious interrupt signal with empty queue -> resume cleanly
                     stack.append(frame)
@@ -598,7 +666,7 @@ class ParallelExecutor:
             self.restore_and_tile_fn(touched_apps, "final overview of all completed tasks")
 
         if cancelled:
-            final_message = f"Stopped by user after {succeeded_count}/{final_total} task(s)."
+            final_message = stop_message or f"Stopped by user after {succeeded_count}/{final_total} task(s)."
         elif all_ok:
             final_message = (
                 f"Successfully completed all {final_total}/{final_total} sequential task(s) "
@@ -614,10 +682,36 @@ class ParallelExecutor:
                 )
             )
 
+        reflection_note: str | None = None
+        reflect_fn = getattr(self.brain, "reflect_after_execution", None)
+        if (
+            self.config.enable_thinking
+            and reflect_fn is not None
+            and (not all_ok or len(all_attempts) >= 4 or observations)
+        ):
+            try:
+                refl = reflect_fn(
+                    command,
+                    success=all_ok,
+                    track_count=final_total,
+                    total_steps=len(all_completed),
+                    total_attempts=len(all_attempts),
+                    observations=observations,
+                )
+                note = (getattr(refl, "summary_note", "") or "").strip()
+                if note:
+                    reflection_note = note
+                    print(f"[think] Future tip: {note}")
+            except Exception as exc:
+                print(f"[think] Reflection skipped ({type(exc).__name__}: {exc})")
+
         summary = RunSummary(
             transcript=command,
             success=all_ok,
+            interrupted=cancelled,
             completed_steps=all_completed,
+            observations=observations,
+            reflection=reflection_note,
             attempts=all_attempts,
             tracks=ordered_tracks,
             decomposition_file=decomposition_path,
@@ -643,6 +737,76 @@ class ParallelExecutor:
             self.window_layout_fn("initial desktop setup")
 
         initial_shot = self.screenshot_fn()
+
+        # Pre-execution strategic thinking: check feasibility, token efficiency, ambiguities, & suggestions
+        think_fn = getattr(self.brain, "think_before_execution", None)
+        if self.config.execution_mode == "sequential" and self.config.enable_thinking and think_fn is not None:
+            print("[think] Evaluating scope, feasibility, and lowest-token strategy...")
+            thought = think_fn(initial_shot, command)
+            print(f"[think] Feasible={thought.feasible} action={thought.action} | {thought.strategy_summary}")
+            self._save_text(run_dir, "pre_thought.json", thought.model_dump_json(indent=2) + "\n")
+
+            if thought.action == "stop_and_report":
+                msg = (thought.spoken_message or thought.strategy_summary).strip()
+                self._speak(msg)
+                summary = RunSummary(
+                    transcript=command,
+                    success=False,
+                    final_message=msg,
+                    run_dir=str(run_dir) if run_dir is not None else None,
+                )
+                self._save_text(run_dir, "run_summary.json", summary.model_dump_json(indent=2) + "\n")
+                return summary
+
+            if thought.action == "ask_user":
+                prompt_text = (thought.spoken_message or thought.question_for_user or "").strip()
+                if self.ask_user_fn is not None and prompt_text:
+                    answer = self.ask_user_fn(prompt_text)
+                    if answer is None:
+                        summary = RunSummary(
+                            transcript=command,
+                            success=False,
+                            final_message=f"Waiting for clarification: {prompt_text}",
+                            run_dir=str(run_dir) if run_dir is not None else None,
+                        )
+                        self._save_text(run_dir, "run_summary.json", summary.model_dump_json(indent=2) + "\n")
+                        return summary
+                    ans_lower = answer.lower()
+                    if any(tok in ans_lower for tok in ("stop", "cancel", "abort", "never mind", "forget it", "no thanks")):
+                        msg = "Okay, cancelled before starting."
+                        self._speak(msg)
+                        summary = RunSummary(
+                            transcript=command,
+                            success=False,
+                            interrupted=True,
+                            final_message=msg,
+                            run_dir=str(run_dir) if run_dir is not None else None,
+                        )
+                        self._save_text(run_dir, "run_summary.json", summary.model_dump_json(indent=2) + "\n")
+                        return summary
+                    if any(tok in ans_lower for tok in ("yes", "sure", "okay", "ok", "go ahead", "sounds good", "please")) and thought.refined_goal:
+                        command = thought.refined_goal
+                    else:
+                        command = f"{command}\nUser clarification/preference: {answer}"
+                    print(f"[think] Updated command after user response -> {command}")
+                elif prompt_text:
+                    # Non-interactive mode (--text / --mock) with no ask_user_fn: report clearly instead of brute-forcing
+                    self._speak(prompt_text)
+                    if not thought.feasible:
+                        summary = RunSummary(
+                            transcript=command,
+                            success=False,
+                            final_message=prompt_text,
+                            run_dir=str(run_dir) if run_dir is not None else None,
+                        )
+                        self._save_text(run_dir, "run_summary.json", summary.model_dump_json(indent=2) + "\n")
+                        return summary
+            elif thought.action in ("proceed", "switch_strategy"):
+                if thought.spoken_message:
+                    self._speak(thought.spoken_message)
+                if thought.refined_goal:
+                    command = thought.refined_goal
+
         print(
             "[analyzer] Breaking command into ordered sequential task(s)..."
             if self.config.execution_mode == "sequential"
